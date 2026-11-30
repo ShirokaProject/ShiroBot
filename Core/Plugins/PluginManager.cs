@@ -902,8 +902,7 @@ internal sealed class PluginManager(
                     {
                         var pluginDirectory = GetStablePluginDirectory(pluginInfo.Id);
                         var dependencies = await PluginRuntimeDependencyManager.PrepareAsync(
-                            actualDllPath,
-                            pluginDirectory).ConfigureAwait(false);
+                            actualDllPath).ConfigureAwait(false);
                         ModelPackages.ValidateDependencies(actualDllPath);
                         loader = CreateLoader(dependencies, pluginInfo.Id);
                         plugin = loader.Load(actualDllPath, pluginInfo.TypeFullName);
@@ -992,8 +991,7 @@ internal sealed class PluginManager(
                         ? GetStablePluginDirectory(pluginInfo.Id)
                         : dllDirectory;
                 var dependencies = await PluginRuntimeDependencyManager.PrepareAsync(
-                    actualDllPath,
-                    pluginDirectory).ConfigureAwait(false);
+                    actualDllPath).ConfigureAwait(false);
                 ModelPackages.ValidateDependencies(actualDllPath);
                 loader = CreateLoader(dependencies, pluginInfo.Id);
                 plugin = loader.Load(actualDllPath, pluginInfo.TypeFullName);

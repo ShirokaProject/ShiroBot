@@ -229,6 +229,10 @@ switch (args)
         PluginMigrationVerification.Run(migrationManifest);
         return;
     }
+    case ["--native-cache"]:
+        await NativeDependencyCacheVerification.RunAsync();
+        return;
+
     case ["--shadow-cleanup"]:
     {
         RestartNoticeVerification.Run();
@@ -258,6 +262,7 @@ RestartNoticeVerification.Run();
 ReleaseNotesVerification.Run();
 ApiAddressVerification.Run();
 DeferredShadowCleanupVerification.Run();
+await NativeDependencyCacheVerification.RunAsync();
 await HostDirectoryLockVerification.RunAsync();
 TomlFormattingVerification.Run();
 await PluginPriorityVerification.RunAsync();

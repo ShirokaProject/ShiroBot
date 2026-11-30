@@ -237,6 +237,12 @@ public static class Program
             foreach (var id in deletedAdapters.Applied) CH.Success($"已删除待卸载适配器: {id}");
             foreach (var (id, error) in deletedAdapters.Failed) CH.Warning($"删除适配器 {id} 失败，下次启动将重试: {error}");
             ReportStagedUpdates("Adapter", adapterPackages.ApplyStagedUpdates());
+
+            // Only now is the installed set final, and nothing has mapped a native library yet.
+            var nativeCleanup = PluginRuntimeDependencyManager.CollectUnused([pluginRootPath, adapterRoot]);
+            if (nativeCleanup.Removed > 0) CH.Success($"已清理 {nativeCleanup.Removed} 个不再使用的 native 依赖。");
+            foreach (var (path, error) in nativeCleanup.Failed)
+                CH.Warning($"native 依赖缓存清理失败，下次启动将重试: {path} - {error}");
             adapterPackages.InitializeInstances();
             var adapterPaths = ResolveAdapterPaths(coreConfig, parserResult.GetValue(adapterOption), adapterPackages);
 

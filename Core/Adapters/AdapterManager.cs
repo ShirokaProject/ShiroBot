@@ -561,9 +561,7 @@ internal sealed partial class AdapterManager(
 
         TraceLoad("dependencies");
         modelPackages.ValidateDependencies(adapterPath);
-        var dependencies = await PluginRuntimeDependencyManager.PrepareAsync(
-            adapterPath,
-            Path.GetDirectoryName(adapterPath) ?? adapterRoot).ConfigureAwait(false);
+        var dependencies = await PluginRuntimeDependencyManager.PrepareAsync(adapterPath).ConfigureAwait(false);
         // Never map the installed DLL: an in-place file replacement can corrupt its lazy-loaded IL
         // before StopAsync is JIT-compiled. Each instance maps an independent, immutable copy.
         // Fresh paths also prevent rollback from reusing a failed version's mapped image.
