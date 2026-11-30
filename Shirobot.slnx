@@ -10,6 +10,7 @@
     <Project Path="SDK/Generators/ShiroBot.SDK.Generators.csproj" />
   </Folder>
   <Folder Name="/Tests/">
+    <Project Path="Tests/AvaloniaUnloadProbe/ShiroBot.AvaloniaUnloadProbe.csproj" />
     <Project Path="Tests/InteropContractProbe/ShiroBot.InteropContractProbe.csproj" />
     <Project Path="Tests/WebJsonPluginProbe/ShiroBot.WebJsonPluginProbe.csproj" />
     <Project Path="Tests/Verification/ShiroBot.Verification.csproj" />

@@ -234,6 +234,16 @@ flowchart LR
 
 不要直接订阅 `AppDomain`、`Console`、`TaskScheduler` 等静态事件，也不要把插件对象存进宿主或其他插件的静态集合。宿主无法解除这些引用，会导致插件程序集常驻内存。
 
+放在静态字段里的 `HttpClient` 也要在卸载时释放。`SocketsHttpHandler` 的连接池里，空闲的 keep-alive 连接挂在进程级的 socket 引擎上；只要还有一条连接，连接池和它的 `ConnectCallback`、证书校验回调等插件代码就一直可达，插件程序集无法回收。不要指望 `PooledConnectionIdleTimeout` 到期后自己关掉，用 `Context.Lifetime.Track` 登记 handler 或 `HttpClient`，或在 `OnUnloadAsync` 中 `Dispose()`。
+
+用实际消息检查卸载后能否回收：
+
+```sh
+dotnet run --project Tests/Verification -- --plugin-unload-check path/to/Plugin.dll 20 --message "要测试的消息"
+```
+
+插件加载后会收到这条群消息，运行 20 秒后卸载，并报告程序集是否已释放。
+
 ## 插件之间互相调用
 
 插件之间可以按名称提供和调用服务、发布和订阅事件：提供方用 `[PluginContract]` 声明契约，调用方放入提供方的 DLL，SDK 在构建时生成契约代码；运行时不共享程序集，任何一方都可以单独卸载和更新。用法和生命周期见[插件之间互相调用](./interop)。

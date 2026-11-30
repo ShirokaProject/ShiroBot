@@ -1,3 +1,4 @@
+using System.Reflection;
 using Avalonia;
 using Avalonia.Platform;
 using Avalonia.Skia;
@@ -83,19 +84,100 @@ public static class AvaloniaIntegration
         }
     }
 
-    public static void ReleasePluginAssembly(string? assemblyName)
+    /// <summary>
+    ///     Removes what Avalonia's process-wide caches hold for a plugin's types, so its collectible assembly can be
+    ///     released. Avalonia lives in the default context and caches property metadata per control type
+    ///     (<c>AvaloniaProperty._metadataCache</c>) and registrations per owner type (<see cref="AvaloniaPropertyRegistry" />);
+    ///     rendering any control defined in a plugin once leaves its <see cref="Type" /> there for good otherwise.
+    ///     Call it after the plugin's code has stopped, so no render fills the caches again. Best effort: rendering
+    ///     must not depend on it, and a newer Avalonia that renames these fields only leaves the assembly resident.
+    /// </summary>
+    internal static void ReleasePluginAssembly(Assembly? assembly)
     {
-        if (string.IsNullOrWhiteSpace(assemblyName)) return;
-        if (Application.Current is null) return;
+        if (assembly is null || Application.Current is null) return;
 
         try
         {
-            AssetLoader.InvalidateAssemblyCache(assemblyName);
+            if (assembly.GetName().Name is { } name) AssetLoader.InvalidateAssemblyCache(name);
+        }
+        catch
+        {
+            // Best effort, as below.
+        }
+
+        try
+        {
+            if (Dispatcher.UIThread.CheckAccess()) ReleasePropertyCaches(assembly);
+            else Dispatcher.UIThread.Invoke(() => ReleasePropertyCaches(assembly));
         }
         catch
         {
             // Best-effort cleanup for collectible plugin ALCs. Rendering must not depend on this succeeding.
         }
+    }
+
+    internal static int ReleasePropertyCaches(Assembly assembly)
+    {
+        Type[] types;
+        try
+        {
+            types = assembly.GetTypes();
+        }
+        catch (ReflectionTypeLoadException e)
+        {
+            types = [.. e.Types.OfType<Type>()];
+        }
+
+        var registry = AvaloniaPropertyRegistry.Instance;
+        var allProperties = ReadField<Dictionary<int, AvaloniaProperty>>(registry, "_properties");
+        var properties = allProperties?.Values.ToArray() ?? [];
+        // Clears the per-type caches and each property's metadata for these types. In Avalonia 12.2 it keeps the
+        // types' entries in the _registered/_attached/_direct tables and every property in _properties, so the
+        // plugin's own properties (and through their OwnerType, its types) stay reachable; those are removed below.
+        registry.UnregisterByModule(types);
+
+        var removed = 0;
+        foreach (var property in properties)
+        {
+            removed += RemoveKeys(ReadField<Dictionary<Type, AvaloniaPropertyMetadata>>(property, "_metadata"));
+            removed += RemoveKeys(ReadField<Dictionary<Type, AvaloniaPropertyMetadata>>(property, "_metadataCache"));
+        }
+
+        foreach (var table in new[] { "_registered", "_attached", "_direct" })
+        {
+            if (ReadField<Dictionary<Type, Dictionary<int, AvaloniaProperty>>>(registry, table) is not { } byType) continue;
+            removed += RemoveKeys(byType);
+            foreach (var owned in byType.Values) removed += RemoveOwned(owned);
+        }
+
+        if (allProperties is not null) removed += RemoveOwned(allProperties);
+        return removed;
+
+        bool IsPlugin(Type type) => type.Assembly == assembly;
+
+        int RemoveKeys<TValue>(Dictionary<Type, TValue>? table)
+        {
+            if (table is null) return 0;
+            var keys = table.Keys.Where(IsPlugin).ToArray();
+            foreach (var key in keys) table.Remove(key);
+            return keys.Length;
+        }
+
+        // Properties a plugin type owns, e.g. its StyledProperty or an attached property it registered on a host type.
+        int RemoveOwned(Dictionary<int, AvaloniaProperty> table)
+        {
+            var ids = table.Where(pair => IsPlugin(pair.Value.OwnerType)).Select(pair => pair.Key).ToArray();
+            foreach (var id in ids) table.Remove(id);
+            return ids.Length;
+        }
+    }
+
+    private static T? ReadField<T>(object target, string name) where T : class
+    {
+        for (var type = target.GetType(); type is not null; type = type.BaseType)
+            if (type.GetField(name, BindingFlags.Instance | BindingFlags.NonPublic) is { } field)
+                return field.GetValue(target) as T;
+        return null;
     }
 
     /// <summary>

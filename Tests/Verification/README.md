@@ -6,11 +6,14 @@ To check that a plugin or adapter DLL releases its collectible assembly after un
 into an isolated temporary host directory, let it run for a few seconds and unload it:
 
 ```sh
-dotnet run --project Tests/Verification -- --plugin-unload-check path/to/Plugin.dll [seconds]
+dotnet run --project Tests/Verification -- --plugin-unload-check path/to/Plugin.dll [seconds] [--message text] [--hold]
 dotnet run --project Tests/Verification -- --adapter-unload-check path/to/Adapter.dll [seconds]
 ```
 
-The plugin check copies the DLL's whole directory. The adapter check copies only the DLL, starts it
+The plugin check copies the DLL's whole directory and provides the host's Avalonia renderer.
+`--message` delivers one group message to the plugin after it loads, so parsing, network access and
+rendering are exercised before the unload. `--hold` keeps the process alive when the assembly is still
+referenced, so `dotnet-dump` or a debugger can find what holds it. The adapter check copies only the DLL, starts it
 with a default config (never your real credentials), applies one config reload and stops it.
 `--plugin-interop` runs the lifetime, named service and event bus checks with `Templates/Examples/PluginInterop`.
 

@@ -4,7 +4,6 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using ShiroBot.Hosting.Context;
 using ShiroBot.Hosting.Logging;
-using ShiroBot.Integrations.Avalonia;
 using ShiroBot.Plugins.Dashboard;
 using ShiroBot.Plugins.Loading;
 using ShiroBot.SDK.Abstractions;
@@ -462,7 +461,6 @@ internal sealed class LoadedPluginHandle : IDashboardOwner
         {
             if (plugin is null) throw new InvalidOperationException("Plugin is not available for unload.");
 
-            ReleaseAvaloniaPluginResources(plugin.GetType().Assembly.GetName().Name);
             // 先停掉插件登记的后台任务和计时器（上下文仍可用），再执行插件自己的 OnUnload，最后释放登记的资源。
             // Disposal occurs after this task, including the deferred cleanup on timeout.
             // ReSharper disable AccessToDisposedClosure
@@ -608,10 +606,6 @@ internal sealed class LoadedPluginHandle : IDashboardOwner
             shadowDirectory);
     }
 
-    private static void ReleaseAvaloniaPluginResources(string? assemblyName)
-    {
-        AvaloniaIntegration.ReleasePluginAssembly(assemblyName);
-    }
 }
 
 internal sealed record PluginUnloadResult(

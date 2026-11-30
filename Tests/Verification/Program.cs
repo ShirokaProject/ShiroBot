@@ -77,8 +77,17 @@ switch (args)
     }
     case ["--plugin-unload-check", var unloadCheckDll, .. var unloadCheckRest]:
     {
+        var options = unloadCheckRest.ToList();
+        var hold = options.Remove("--hold");
+        string? message = null;
+        if (options.IndexOf("--message") is >= 0 and var index && index + 1 < options.Count)
+        {
+            message = options[index + 1];
+            options.RemoveRange(index, 2);
+        }
+
         await PluginInteropVerification.CheckPluginUnloadAsync(unloadCheckDll,
-            unloadCheckRest is [var seconds] ? int.Parse(seconds) : 3);
+            options is [var seconds] ? int.Parse(seconds) : 3, hold, message);
         return;
     }
     case ["--adapter-unload-check", var adapterCheckDll, .. var adapterCheckRest]:
@@ -229,8 +238,13 @@ switch (args)
         PluginMigrationVerification.Run(migrationManifest);
         return;
     }
+    case ["--avalonia-unload"]:
+        await PluginInteropVerification.VerifyAvaloniaUnloadAsync();
+        return;
+
     case ["--native-cache"]:
         await NativeDependencyCacheVerification.RunAsync();
+await PluginInteropVerification.VerifyAvaloniaUnloadAsync();
         return;
 
     case ["--shadow-cleanup"]:

@@ -19,6 +19,8 @@
     <!-- 只复制 DLL 供 PluginWebJsonVerification 加载到可回收 ALC，测试代码不引用它的类型。 -->
     <ProjectReference Include="../WebJsonPluginProbe/ShiroBot.WebJsonPluginProbe.csproj" />
     <ProjectReference Include="../../Templates/Examples/PluginInterop/GreeterClient/ShiroBot.Samples.GreeterClient.csproj" />
+    <!-- 只复制 DLL 供 Avalonia 卸载验证加载到可回收 ALC，测试代码不引用它的类型。 -->
+    <ProjectReference Include="../AvaloniaUnloadProbe/ShiroBot.AvaloniaUnloadProbe.csproj" />
     <None Include="../AbiFixtures/frozen/**/*.dll" Link="fixtures/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

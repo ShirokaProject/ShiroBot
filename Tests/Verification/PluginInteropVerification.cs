@@ -1,3 +1,4 @@
+using ShiroBot.Integrations.Avalonia;
 using System.Buffers;
 using System.Reflection;
 using System.Runtime.Loader;
@@ -415,9 +416,12 @@ internal static class PluginInteropVerification
 
     /// <summary>
     ///     开发者自检：把任意插件 DLL（连同所在目录的依赖）加载进隔离的插件目录，运行一段时间后卸载，
-    ///     报告程序集能否被回收。用法：<c>dotnet run --project Tests/Verification -- --plugin-unload-check 插件.dll [秒数]</c>。
+    ///     报告程序集能否被回收。用法：<c>dotnet run --project Tests/Verification -- --plugin-unload-check 插件.dll [秒数] [--message 文本] [--hold]</c>；
+    ///     <c>--message</c> 在加载后向插件投递一条群消息，检查处理消息（解析、渲染）之后能否回收；
+    ///     <c>--hold</c> 在未能回收时保持进程，便于用 dotnet-dump 查找残留引用。
     /// </summary>
-    public static async Task CheckPluginUnloadAsync(string dllPath, int runSeconds)
+    public static async Task CheckPluginUnloadAsync(string dllPath, int runSeconds, bool holdOnFailure = false,
+        string? message = null)
     {
         dllPath = Path.GetFullPath(dllPath);
         var root = Path.Combine(Path.GetTempPath(), "ShiroBot.UnloadCheck", Guid.NewGuid().ToString("N"));
@@ -429,11 +433,14 @@ internal static class PluginInteropVerification
 
         var logs = new HostLogHub();
         var botContext = new BotContext(null, [], [], new WebHostContext("http://127.0.0.1", false), logs);
-        botContext.RegisterAdapter(new VerificationAdapter("qq"));
+        var adapter = new VerificationAdapter("qq");
+        botContext.RegisterAdapter(adapter);
         var runtime = new HostRuntimeState(DateTimeOffset.UtcNow);
         var resolver = new SharedAssemblyResolver();
-        // 与宿主启动时一样提供 SDK 和内置 Model 包，按真实环境加载第三方插件。
+        // 与宿主启动时一样提供 SDK、内置 Model 包和 Avalonia 渲染，按真实环境加载第三方插件。
         resolver.Register(["ShiroBot.SDK"], AssemblyLoadContext.Default);
+        botContext.AttachRenderer(AvaloniaIntegration.PrepareRenderer("Light"));
+        resolver.Register(["Avalonia", "SkiaSharp", "HarfBuzzSharp", "MicroCom"], AssemblyLoadContext.Default);
         var models = new ModelPackageRegistry(resolver);
         models.RegisterBuiltIn(typeof(QGroup).Assembly);
         models.RegisterBuiltIn(typeof(DiscordUser).Assembly);
@@ -448,10 +455,37 @@ internal static class PluginInteropVerification
                      ?? throw new InvalidOperationException("The plugin did not load: " + string.Join(" | ",
                          logs.GetHistory("system", 20).Select(log => log.Message)));
             Console.WriteLine($"Loaded {id}; running {runSeconds}s before unloading.");
+            if (message is not null)
+            {
+                // Exercise what the plugin does on a real message (parsing, rendering), not only its idle state.
+                var loaded = manager.GetLoadedPluginSnapshot().Single();
+                var group = new MessageEvent
+                {
+                    Platform = "qq", MessageId = "unload-check", Channel = Channel.Group("group"),
+                    Sender = new User("user"), Segments = [new TextSegment(message)]
+                };
+                using (AdapterExecutionContext.Enter("qq"))
+                {
+                    await loaded.DispatchAsync<IBotEventSubscriber>(subscriber => subscriber.OnEventAsync(group));
+                }
+            }
+
             await Task.Delay(TimeSpan.FromSeconds(runSeconds));
+            if (message is not null)
+                Console.WriteLine($"{id} sent {adapter.MessageService.Sent.Count} message(s) for the test message: " +
+                                  string.Join(" | ", adapter.MessageService.Sent.Select(sent =>
+                                      string.Join(" + ", sent.Segments.Select(segment => segment.GetType().Name)))));
             if (!await manager.ScheduleUnloadPluginByName(dispatcher, id))
                 throw new InvalidOperationException($"{id} refused to unload.");
             var notice = JsonSerializer.Serialize(runtime.CreateRestartNotice("plugin"));
+            if (!notice.Contains("\"recommended\":false") && holdOnFailure)
+            {
+                // Keep the leaked assembly in memory so a debugger or dotnet-dump can find what still references it.
+                Console.WriteLine($"{id} is still referenced. Process {Environment.ProcessId} is held; " +
+                                  $"run `dotnet-dump collect -p {Environment.ProcessId}`, then press Enter.");
+                await Console.In.ReadLineAsync();
+            }
+
             if (!notice.Contains("\"recommended\":false"))
                 throw new InvalidOperationException($"{id} unloaded its logic but its assembly is still referenced: " +
                                                     string.Join(" | ",
@@ -470,6 +504,28 @@ internal static class PluginInteropVerification
             catch (IOException)
             {
             }
+        }
+    }
+
+    /// <summary>
+    ///     A plugin that renders a control with its own Avalonia property must still release its assembly: the host
+    ///     removes the plugin's types from Avalonia's process-wide property caches when it unloads.
+    /// </summary>
+    public static async Task VerifyAvaloniaUnloadAsync()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "ShiroBot.AvaloniaUnload", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        var path = Path.Combine(directory, "ShiroBot.AvaloniaUnloadProbe.dll");
+        // 只复制文件，不在测试进程里引用探针的类型，避免它进入默认 ALC。
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "ShiroBot.AvaloniaUnloadProbe.dll"), path);
+        try
+        {
+            await CheckPluginUnloadAsync(path, 0);
+            Console.WriteLine("Avalonia plugin control render and unload verification passed.");
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
         }
     }
 

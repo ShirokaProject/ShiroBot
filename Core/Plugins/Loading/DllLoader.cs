@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Runtime.Loader;
 using ShiroBot.Components.Updates;
 using ShiroBot.SDK.Abstractions;
+using ShiroBot.Integrations.Avalonia;
 
 namespace ShiroBot.Plugins.Loading;
 
@@ -85,9 +86,18 @@ public class DllLoader<T>
                ?? throw new InvalidOperationException("Failed to create dllInstance");
     }
 
+    /// <summary>
+    ///     Starts unloading the collectible context. Callers invoke it once the component's code has stopped, which
+    ///     is also when the shared Avalonia caches can drop its types without a render refilling them.
+    /// </summary>
     public WeakReference? BeginUnload()
     {
-        if (_alc is { IsCollectible: true }) _alc.Unload();
+        if (_alc is { IsCollectible: true })
+        {
+            foreach (var assembly in _alc.Assemblies) AvaloniaIntegration.ReleasePluginAssembly(assembly);
+            _alc.Unload();
+        }
+
         _alc = null;
         DeleteReloadShadow();
 
