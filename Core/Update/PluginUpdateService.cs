@@ -96,6 +96,7 @@ internal static class PluginUpdateService
             var version = package.Info.Version;
             if (installedPath is not null)
             {
+                var retainedBefore = pluginManager.GetRetainedAssemblyCount(id);
                 var replacement = await ReplaceInstalledPluginAsync(pluginManager, eventDispatcher, routePolicy,
                     package,
                     new InstalledPluginInfo(installedPath, loaded?.Version ?? ""), loaded, true)
@@ -113,7 +114,9 @@ internal static class PluginUpdateService
 
                 await LoadReplacementAsync(pluginManager, eventDispatcher, routePolicy, id, version, replacement,
                     loaded is not null).ConfigureAwait(false);
-                return new PluginUpdateResult(false, $"插件 {id} 已更新到 {version}");
+                // The old version's code no longer runs, but its assembly stays in memory until the host restarts.
+                var retained = pluginManager.GetRetainedAssemblyCount(id) > retainedBefore;
+                return new PluginUpdateResult(false, $"插件 {id} 已更新到 {version}", AssemblyRetained: retained);
             }
 
             InstallUploadedPlugin(pluginManager, package);
@@ -139,10 +142,20 @@ internal static class PluginUpdateService
         string id, string version, PluginReplacement replacement, bool wasLoaded)
     {
         await pluginManager.ScheduleLoadPluginByName(eventDispatcher, routePolicy, id).ConfigureAwait(false);
-        if (IsLoaded())
+        if (IsLoadedVersion())
         {
             replacement.Commit();
             return;
+        }
+
+        var running = pluginManager.GetLoadedPluginSnapshot().FirstOrDefault(plugin =>
+            string.Equals(plugin.Name, id, StringComparison.OrdinalIgnoreCase));
+        if (running is not null)
+        {
+            // Something else answered to the name. Keep the new files in place and say what actually runs.
+            replacement.Commit();
+            throw new InvalidOperationException(
+                $"插件 {id} 的新版本 {version} 已安装，但运行的是 {running.Version}（{running.AssemblyPath}），请检查 plugins 目录中是否有重复的插件文件。");
         }
 
         var loadError = pluginManager.GetPluginLoadError(id) ?? "请检查宿主日志";
@@ -166,6 +179,14 @@ internal static class PluginUpdateService
         {
             return pluginManager.GetLoadedPluginSnapshot().Any(plugin =>
                 string.Equals(plugin.Name, id, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // Another copy of the plugin found by its name, e.g. a leftover DLL elsewhere in plugins, is not the update.
+        bool IsLoadedVersion()
+        {
+            return pluginManager.GetLoadedPluginSnapshot().Any(plugin =>
+                string.Equals(plugin.Name, id, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(plugin.Version, version, StringComparison.OrdinalIgnoreCase));
         }
     }
 
@@ -507,7 +528,12 @@ internal static class PluginUpdateService
         string Type,
         PluginProbeInfo Info);
 
-    internal sealed record PluginUpdateResult(bool PendingRestart, string Message, string? Reason = null);
+    /// <param name="AssemblyRetained">The update went live, but the replaced version's assembly is still referenced.</param>
+    internal sealed record PluginUpdateResult(
+        bool PendingRestart,
+        string Message,
+        string? Reason = null,
+        bool AssemblyRetained = false);
 
     /// <summary>
     ///     Outcome of replacing an installed plugin's files. With <c>keepPrevious</c>, call <see cref="Commit" />

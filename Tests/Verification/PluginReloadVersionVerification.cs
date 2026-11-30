@@ -60,6 +60,20 @@ internal static class PluginReloadVersionVerification
                 throw new Exception("Update reused the resident v1 assembly.");
             GC.KeepAlive(oldAssembly);
             oldAssembly = plugins.GetLoadedPluginSnapshot().Single().PluginAssembly;
+
+            // An update that goes live while the replaced assembly stays pinned says so, which lets automatic
+            // updates restart the host to release it.
+            var retainedBefore = plugins.GetRetainedAssemblyCount("update-probe.plugin");
+            var update = await PluginUpdateService.InstallPackageAsync(plugins, dispatcher, new PluginRouteConfig(),
+                PluginUpdateService.PreparePluginUploadPackage(plugins,
+                    Path.Combine(fixtureDirectory, "v1", "ShiroBot.UpdateProbe.dll")), "update-probe.plugin");
+            AssertVersion("1.0.0");
+            if (update.PendingRestart || !update.AssemblyRetained ||
+                plugins.GetRetainedAssemblyCount("update-probe.plugin") != retainedBefore + 1)
+                throw new Exception("An update that left the old assembly resident was not reported as retained.");
+            GC.KeepAlive(oldAssembly);
+            oldAssembly = plugins.GetLoadedPluginSnapshot().Single().PluginAssembly;
+
             // Manual deployment can truncate the installed file before requesting a reload.
             File.Copy(Path.Combine(fixtureDirectory, "v1", "ShiroBot.UpdateProbe.dll"), path, true);
             await plugins.UnloadAllAsync(dispatcher);

@@ -15,7 +15,8 @@ namespace ShiroBot.Update;
 ///     One automatic update pass over the enabled kinds. The host goes first: when it updates, the process restarts
 ///     straight away and <see cref="ResumeAsync" /> finishes the plugins and adapters in the new host, so a plugin built
 ///     for the new host is never loaded into the old one. Otherwise plugins, then adapters, are updated here; updates
-///     that could only be staged restart the host when <see cref="UpdateConfig.RestartOnPending" /> is on. What
+///     that could only be staged, and plugin updates that left the old version's assembly in memory, restart the host
+///     when <see cref="UpdateConfig.RestartOnPending" /> is on. What
 ///     happened is sent to the owners as one summary, before any restart and again once a host update has come up,
 ///     where it says the host update succeeded and lists the plugins and adapters updated along with it; a run with
 ///     nothing to update sends nothing. Excluded plugins and adapters are left alone, and with
@@ -150,27 +151,41 @@ internal sealed class AutoUpdateRunner(
     private async Task UpdateComponentsAsync(CancellationToken cancellationToken)
     {
         var pending = new List<StagedComponentUpdate>();
-        if (config.Update.Plugins) await UpdatePluginsAsync(pending, cancellationToken).ConfigureAwait(false);
+        // Updated and running, but the replaced version's assembly could not be released (adapters in that state
+        // are staged instead, so they arrive in pending).
+        var retained = new List<string>();
+        if (config.Update.Plugins) await UpdatePluginsAsync(pending, retained, cancellationToken).ConfigureAwait(false);
         if (config.Update.Adapters) await UpdateAdaptersAsync(pending, cancellationToken).ConfigureAwait(false);
 
-        if (pending.Count == 0)
+        var retainedNames = string.Join("、", retained);
+        if (pending.Count == 0 && (retained.Count == 0 || !config.Update.RestartOnPending))
         {
+            if (retained.Count > 0)
+                Report($"{retainedNames} 的旧版本程序集未能释放，新版本已在运行，建议重启宿主释放内存。", true);
             BotLog.Info("自动更新完成。");
             await SendReportAsync(cancellationToken).ConfigureAwait(false);
             return;
         }
 
-        // Recorded either way, so whichever restart applies them, automatic or by hand, reports how they came up.
-        hostUpdateResume.AddStaged(pending);
-        var names = string.Join("、", pending.Select(item => $"{item.Label} {item.To}"));
-        if (!config.Update.RestartOnPending)
+        if (pending.Count > 0)
         {
-            Report($"{names} 无法热替换，新版本已暂存，需要重启宿主完成更新，重启后会发送更新结果。", true);
-            await SendReportAsync(cancellationToken).ConfigureAwait(false);
-            return;
+            // Recorded either way, so whichever restart applies them, automatic or by hand, reports how they came up.
+            hostUpdateResume.AddStaged(pending);
+            var names = string.Join("、", pending.Select(item => $"{item.Label} {item.To}"));
+            if (!config.Update.RestartOnPending)
+            {
+                if (retained.Count > 0)
+                    Report($"{retainedNames} 的旧版本程序集未能释放，新版本已在运行，建议重启宿主释放内存。", true);
+                Report($"{names} 无法热替换，新版本已暂存，需要重启宿主完成更新，重启后会发送更新结果。", true);
+                await SendReportAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            Report($"{names} 无法热替换，新版本已暂存，正在重启宿主完成更新…", true);
         }
 
-        Report($"{names} 无法热替换，新版本已暂存，正在重启宿主完成更新…", true);
+        if (retained.Count > 0)
+            Report($"{retainedNames} 的旧版本程序集未能释放，新版本已在运行，正在重启宿主释放内存…", true);
         await SendReportAsync(cancellationToken).ConfigureAwait(false);
         var restart = powerControl.Restart();
         if (restart.Ok) return;
@@ -243,7 +258,8 @@ internal sealed class AutoUpdateRunner(
         await notifyOwners(string.Join("\n", lines), null, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task UpdatePluginsAsync(List<StagedComponentUpdate> pending, CancellationToken cancellationToken)
+    private async Task UpdatePluginsAsync(List<StagedComponentUpdate> pending, List<string> retained,
+        CancellationToken cancellationToken)
     {
         foreach (var plugin in pluginManager.GetLoadedPluginSnapshot()
                      .Where(plugin => !string.IsNullOrWhiteSpace(plugin.GithubRepo)))
@@ -273,7 +289,11 @@ internal sealed class AutoUpdateRunner(
                     .ConfigureAwait(false);
                 if (!result.PendingRestart)
                 {
-                    Updated("插件 " + plugin.Name, plugin.Version, update.LatestVersion);
+                    // What the host now runs, not the release tag: the two can differ.
+                    var running = pluginManager.GetLoadedPluginSnapshot().FirstOrDefault(loaded =>
+                        string.Equals(loaded.Name, plugin.Name, StringComparison.OrdinalIgnoreCase))?.Version;
+                    Updated("插件 " + plugin.Name, plugin.Version, running ?? update.LatestVersion);
+                    if (result.AssemblyRetained) retained.Add("插件 " + plugin.Name);
                     continue;
                 }
 

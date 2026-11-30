@@ -126,7 +126,7 @@ public class UpdateConfig
     [ConfigField("自动更新的执行时间，格式 HH:mm，使用宿主所在系统的本地时区；到点后一小时内未运行的宿主当天跳过。", Label = "自动更新时间")]
     public string Time { get; set; } = AutoUpdateSchedule.DefaultTime;
 
-    [ConfigField("自动更新时插件或适配器无法热替换（新版本已暂存，等待重启）时，自动重启宿主完成更新。", Label = "热更新失败时自动重启")]
+    [ConfigField("自动更新时插件或适配器无法热替换（新版本已暂存，等待重启），或热替换后旧版本程序集未能释放时，自动重启宿主。", Label = "热更新失败时自动重启")]
     public bool RestartOnPending { get; set; } = true;
 
     /// <summary>Whether any automatic update is on.</summary>

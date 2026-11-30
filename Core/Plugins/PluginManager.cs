@@ -78,6 +78,9 @@ internal sealed class PluginManager(
     private readonly List<LoadedPluginHandle> _loadedPlugins = [];
     private readonly HashSet<string> _loadingPluginIds = new(StringComparer.OrdinalIgnoreCase);
 
+    // Unloads whose collectible assembly stayed referenced, per plugin ID; only a host restart releases them.
+    private readonly ConcurrentDictionary<string, int> _retainedAssemblies = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly ConcurrentDictionary<string, PluginProbeCacheEntry> _probeCache =
         new(StringComparer.OrdinalIgnoreCase);
 
@@ -719,6 +722,7 @@ internal sealed class PluginManager(
                 if (aliveObjects.Count > 0)
                     CH.Warning($"热卸载诊断: {unloadResult.Name} 存活对象: {string.Join(", ", aliveObjects)}");
 
+                _retainedAssemblies.AddOrUpdate(unloadResult.Name, 1, (_, count) => count + 1);
                 runtimeState.RecommendRestart("plugin:" + unloadResult.Name,
                     $"插件 {unloadResult.Name} 的旧程序集仍未释放，建议重启宿主完成清理。");
                 CH.Warning($"插件逻辑已卸载，但程序集仍有残留引用: {unloadResult.Name} ({unloadResult.AssemblyPath})，建议重启宿主以释放旧程序集。");
@@ -751,6 +755,12 @@ internal sealed class PluginManager(
                 $"插件 {pluginId} 的旧文件未完成清理，建议重启宿主并检查文件占用。");
             CH.Warning($"旧插件影子 DLL 清理或登记失败: {shadowDirectory} - {ex.Message}，建议重启宿主。");
         }
+    }
+
+    /// <summary>How many unloaded versions of the plugin still hold their assembly in this process.</summary>
+    internal int GetRetainedAssemblyCount(string pluginId)
+    {
+        return _retainedAssemblies.GetValueOrDefault(pluginId);
     }
 
     public Task ScheduleLoadPluginByName(
