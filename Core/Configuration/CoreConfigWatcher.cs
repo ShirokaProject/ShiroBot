@@ -113,6 +113,27 @@ internal sealed class CoreConfigWatcher : IDisposable
             changes.Add("owner_notifications");
         }
 
+        if (!active.Notifications.SameAs(updated.Notifications))
+        {
+            active.Notifications = updated.Notifications;
+            changes.Add("notifications");
+        }
+
+        // The access guard reads these on every request, so they apply without a restart.
+        if (active.Api.BanEnabled != updated.Api.BanEnabled || active.Api.BanMaxFailures != updated.Api.BanMaxFailures ||
+            active.Api.BanFindMinutes != updated.Api.BanFindMinutes || active.Api.BanMinutes != updated.Api.BanMinutes ||
+            !ArrayEquals(active.Api.BanIgnore, updated.Api.BanIgnore) ||
+            !ArrayEquals(active.Api.TrustedProxies, updated.Api.TrustedProxies))
+        {
+            active.Api.BanEnabled = updated.Api.BanEnabled;
+            active.Api.BanMaxFailures = updated.Api.BanMaxFailures;
+            active.Api.BanFindMinutes = updated.Api.BanFindMinutes;
+            active.Api.BanMinutes = updated.Api.BanMinutes;
+            active.Api.BanIgnore = updated.Api.BanIgnore;
+            active.Api.TrustedProxies = updated.Api.TrustedProxies;
+            changes.Add("api.ban");
+        }
+
         if (!active.Update.SameAs(updated.Update))
         {
             active.Update = updated.Update;

@@ -11,12 +11,27 @@ internal sealed record OwnerReply(UserReference Owner, string Text, Func<string,
 /// <summary>Handles a reply; returns true once the notification is resolved, which ends it for every owner.</summary>
 internal delegate Task<bool> OwnerReplyHandler(OwnerReply reply);
 
+/// <summary>What a notification is about; each kind but <see cref="General" /> has its own switch in [notifications].</summary>
+internal enum OwnerNotificationKind
+{
+    /// <summary>Not tied to a kind, e.g. an automatic update that was interrupted; follows only the master switch.</summary>
+    General,
+    HostUpdate,
+    PluginUpdate,
+    AdapterUpdate,
+    NewLogin
+}
+
 /// <summary>Sends a notification to the owners, optionally accepting replies.</summary>
-internal delegate Task OwnerNotify(string text, OwnerReplyHandler? onReply, CancellationToken cancellationToken);
+internal delegate Task OwnerNotify(string text, OwnerReplyHandler? onReply, CancellationToken cancellationToken,
+    OwnerNotificationKind kind = OwnerNotificationKind.General);
+
+/// <summary>How a test notification went: how many owners got it, and why the others did not.</summary>
+internal sealed record OwnerNotificationTestResult(int Sent, IReadOnlyList<string> Failures, string? Problem);
 
 /// <summary>
-///     Direct messages to the configured owners about things they should know (updates, failures, restarts),
-///     gated by <see cref="CoreConfig.OwnerNotifications" />. A notification can accept quote-replies, e.g. to
+///     Direct messages to the configured owners about things they should know (updates, failures, restarts, new
+///     sign-ins), gated by <see cref="CoreConfig.OwnerNotifications" /> and, per kind, by <see cref="CoreConfig.Notifications" />. A notification can accept quote-replies, e.g. to
 ///     confirm a pending update; owner commands outside a reply can build on the same handler later.
 /// </summary>
 internal sealed class OwnerNotifier(BotContext bot, CoreConfig config)
@@ -24,15 +39,60 @@ internal sealed class OwnerNotifier(BotContext bot, CoreConfig config)
     /// <summary>How long a notification accepts replies.</summary>
     internal static readonly TimeSpan ReplyWindow = TimeSpan.FromHours(24);
 
-    public async Task NotifyAsync(string text, OwnerReplyHandler? onReply = null,
-        CancellationToken cancellationToken = default)
+    public Task NotifyAsync(string text, OwnerReplyHandler? onReply = null,
+        CancellationToken cancellationToken = default, OwnerNotificationKind kind = OwnerNotificationKind.General)
     {
-        if (!config.OwnerNotifications) return;
+        return IsEnabled(kind) ? SendAsync(text, onReply, null, cancellationToken) : Task.CompletedTask;
+    }
+
+    /// <summary>Whether notifications of this kind are sent: the master switch and the kind's own switch are on.</summary>
+    public bool IsEnabled(OwnerNotificationKind kind)
+    {
+        return IsEnabled(config, kind);
+    }
+
+    /// <inheritdoc cref="IsEnabled(OwnerNotificationKind)" />
+    internal static bool IsEnabled(CoreConfig config, OwnerNotificationKind kind)
+    {
+        var kinds = config.Notifications;
+        return config.OwnerNotifications && kind switch
+        {
+            OwnerNotificationKind.HostUpdate => kinds.HostUpdates,
+            OwnerNotificationKind.PluginUpdate => kinds.PluginUpdates,
+            OwnerNotificationKind.AdapterUpdate => kinds.AdapterUpdates,
+            OwnerNotificationKind.NewLogin => kinds.NewLogins,
+            _ => true
+        };
+    }
+
+    /// <summary>Sends a test message to every owner, whatever the kinds are set to, and reports who got it.</summary>
+    public async Task<OwnerNotificationTestResult> SendTestAsync(CancellationToken cancellationToken = default)
+    {
+        if (!config.OwnerNotifications)
+            return new OwnerNotificationTestResult(0, [], "「推送 Owner 通知」已关闭，打开并保存后再测试。");
+        if (bot.OwnerList.Count == 0)
+            return new OwnerNotificationTestResult(0, [], "还没有配置 Owner，请先在「权限」里添加 Owner 并保存。");
+
+        var instances = bot.GetAdapterInstances().Select(instance => instance.Id)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var failures = bot.OwnerList.Where(owner => !instances.Contains(owner.InstanceId))
+            .Select(owner => $"{owner.ToConfigString()}：适配器实例 {owner.InstanceId} 没有启动").ToList();
+        var sent = await SendAsync(
+            $"【ShiroBot 测试通知】这是一条测试消息，收到说明 Owner 通知可以正常送达。\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}",
+            null, failures, cancellationToken).ConfigureAwait(false);
+        return new OwnerNotificationTestResult(sent, failures,
+            sent == 0 && failures.Count == 0 ? "没有可以送达的 Owner。" : null);
+    }
+
+    private async Task<int> SendAsync(string text, OwnerReplyHandler? onReply, List<string>? failures,
+        CancellationToken cancellationToken)
+    {
         var instances = bot.GetAdapterInstances().Select(instance => instance.Id)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         // Every owner's copy shares one resolution: the first handled reply ends them all.
         var subscriptions = new List<IReplySubscription>();
         var resolved = 0;
+        var sentCount = 0;
 
         foreach (var owner in bot.OwnerList.Where(owner => instances.Contains(owner.InstanceId)))
         {
@@ -47,6 +107,7 @@ internal sealed class OwnerNotifier(BotContext bot, CoreConfig config)
                         .ConfigureAwait(false);
                 }
 
+                sentCount++;
                 if (onReply is null || sent.Reference is not { } reference) continue;
 
                 lock (subscriptions)
@@ -78,7 +139,10 @@ internal sealed class OwnerNotifier(BotContext bot, CoreConfig config)
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 BotLog.Warning($"通知 Owner {owner.ToConfigString()} 失败: {ex.Message}");
+                failures?.Add($"{owner.ToConfigString()}：{ex.Message}");
             }
         }
+
+        return sentCount;
     }
 }

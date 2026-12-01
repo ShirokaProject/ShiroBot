@@ -58,9 +58,14 @@ public class CoreConfig
         GroupDescription = "定义供插件权限检查使用的账号列表。", GroupOrder = 30, Order = 10)]
     public string[] OwnerList { get; set; } = [];
 
-    [ConfigField("私聊推送重要信息给 Owner：自动更新结果、更新失败、需要重启或手动操作等；待确认的更新可直接回复消息确认或取消。", Label = "推送 Owner 通知", Default = "true",
-        Group = "permissions", GroupLabel = "权限", GroupOrder = 30, Order = 15)]
+    [ConfigField("私聊推送重要信息给 Owner：自动更新结果、更新失败、需要重启或手动操作、新设备登录等；待确认的更新可直接回复消息确认或取消。关闭后下面各项都不推送。", Label = "推送 Owner 通知", Default = "true",
+        Group = "notifications", GroupLabel = "通知", GroupIcon = "notifications",
+        GroupDescription = "私聊推送给 Owner 的消息；Owner 需要在已启动的适配器实例上。", GroupOrder = 28, Order = 10)]
     public bool OwnerNotifications { get; set; } = true;
+
+    [ConfigField("按类别选择推送给 Owner 的通知。", Label = "通知类别", Type = "section", Group = "notifications",
+        GroupLabel = "通知", GroupOrder = 28, Order = 20)]
+    public NotificationConfig Notifications { get; set; } = new();
 
     [ConfigField("管理员身份列表，格式 instanceId:userId；Owner 已自动拥有管理员权限。", Label = "Admin 列表", Type = "users", Default = "[]",
         Group = "permissions", GroupLabel = "权限", GroupOrder = 30, Order = 20)]
@@ -99,6 +104,28 @@ public sealed class LocalLogConfig
     public void Validate()
     {
         if (RetentionDays is < 1 or > 3650) throw new InvalidOperationException("日志保留天数必须是 1–3650 的整数。");
+    }
+}
+
+/// <summary>The <c>[notifications]</c> table: which owner notifications are sent, under <see cref="CoreConfig.OwnerNotifications" />.</summary>
+public sealed class NotificationConfig
+{
+    [ConfigField("发现主程序新版本、主程序自动更新的结果，以及更新后重启的情况。", Label = "主程序更新", Default = "true", Order = 10)]
+    public bool HostUpdates { get; set; } = true;
+
+    [ConfigField("发现插件新版本、插件自动更新的结果，以及需要重启才能完成的插件更新。", Label = "插件更新", Default = "true", Order = 20)]
+    public bool PluginUpdates { get; set; } = true;
+
+    [ConfigField("适配器自动更新的结果，以及需要重启才能完成的适配器更新。", Label = "适配器更新", Default = "true", Order = 30)]
+    public bool AdapterUpdates { get; set; } = true;
+
+    [ConfigField("从没登录过的设备（IP 与浏览器组合）用 API 密钥登录 Dashboard 或调用 API 时通知。", Label = "新设备登录", Default = "true", Order = 40)]
+    public bool NewLogins { get; set; } = true;
+
+    public bool SameAs(NotificationConfig other)
+    {
+        return HostUpdates == other.HostUpdates && PluginUpdates == other.PluginUpdates &&
+               AdapterUpdates == other.AdapterUpdates && NewLogins == other.NewLogins;
     }
 }
 
@@ -163,6 +190,24 @@ public class ApiHostConfig
 
     [ConfigField("反向代理后的外部基础 URL 列表，例如 https://bot.example.com；插件生成链接使用第一个非空地址，空列表使用监听地址。", Label = "外部基础 URL", Type = "array")]
     public string[] PublicBaseUrl { get; set; } = [];
+
+    [ConfigField("同一 IP 多次使用错误的 API 密钥后暂时拒绝它的所有 API 请求，防止暴力猜测密钥；没带密钥的请求不计入。修改即时生效。", Label = "错误密钥封禁", Default = "true")]
+    public bool BanEnabled { get; set; } = true;
+
+    [ConfigField("在统计时间内错误多少次后封禁。", Label = "封禁前允许错误次数", Default = "5", Min = 1, Max = 1000)]
+    public int BanMaxFailures { get; set; } = 5;
+
+    [ConfigField("统计错误次数的时间窗口（分钟）。", Label = "统计时间（分钟）", Default = "10", Min = 1, Max = 1440)]
+    public int BanFindMinutes { get; set; } = 10;
+
+    [ConfigField("封禁持续多久（分钟）。宿主重启后封禁解除；也可在控制台执行 api unban。", Label = "封禁时长（分钟）", Default = "30", Min = 1, Max = 525600)]
+    public int BanMinutes { get; set; } = 30;
+
+    [ConfigField("从不封禁的 IP 或网段（CIDR，例如 192.168.1.0/24）。默认包含本机，避免反向代理没传客户端地址时把所有人一起封掉。", Label = "不封禁的地址", Type = "array", Default = "[\"127.0.0.1\", \"::1\"]")]
+    public string[] BanIgnore { get; set; } = ["127.0.0.1", "::1"];
+
+    [ConfigField("可信的反向代理地址或网段。请求来自这些地址时，按 X-Forwarded-For 识别真实客户端 IP，用于封禁和登录记录；其他来源的 X-Forwarded-For 会被忽略。", Label = "可信反向代理", Type = "array", Default = "[\"127.0.0.1\", \"::1\"]")]
+    public string[] TrustedProxies { get; set; } = ["127.0.0.1", "::1"];
 
     public string GetPrimaryBaseUrl()
     {

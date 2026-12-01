@@ -23,7 +23,7 @@ public static class Updater
     private static readonly ConcurrentDictionary<string, PendingUpdateEntry> PendingUpdates =
         new(StringComparer.OrdinalIgnoreCase);
 
-    private static OwnerNotify _notifyOwners = (_, _, _) => Task.CompletedTask;
+    private static OwnerNotify _notifyOwners = (_, _, _, _) => Task.CompletedTask;
     private static string? _githubProxy;
     private static readonly TimeSpan ApiTimeout = TimeSpan.FromSeconds(30);
     internal static HttpClient HttpClient { get; set; } = new();
@@ -184,7 +184,8 @@ public static class Updater
             (string.IsNullOrWhiteSpace(update.AssetName) ? string.Empty : $"文件: {update.AssetName}\n") +
             ConfirmHint(id, "update"),
             ConfirmByReply(id),
-            cancellationToken);
+            cancellationToken,
+            OwnerNotificationKind.HostUpdate);
 
         return id;
     }
@@ -221,7 +222,8 @@ public static class Updater
             (string.IsNullOrWhiteSpace(request.AssetDownloadUrl) ? string.Empty : $"文件: {request.AssetDownloadUrl}\n") +
             ConfirmHint(id, "plugin update"),
             ConfirmByReply(id),
-            cancellationToken);
+            cancellationToken,
+            OwnerNotificationKind.PluginUpdate);
 
         return id;
     }
@@ -294,7 +296,8 @@ public static class Updater
         try
         {
             if (entry.Target == UpdateTarget.Host)
-                await _notifyOwners($"宿主更新即将执行并重启: {entry.Name} ({entry.Id})", null, cancellationToken);
+                await _notifyOwners($"宿主更新即将执行并重启: {entry.Name} ({entry.Id})", null, cancellationToken,
+                    OwnerNotificationKind.HostUpdate);
             await entry.ExecuteAsync(cancellationToken).ConfigureAwait(false);
         }
         catch
@@ -305,7 +308,8 @@ public static class Updater
 
         if (entry.Target == UpdateTarget.Host) return true;
 
-        await _notifyOwners($"更新任务已执行: {entry.Name} ({entry.Id})", null, cancellationToken);
+        await _notifyOwners($"更新任务已执行: {entry.Name} ({entry.Id})", null, cancellationToken,
+            entry.Target == UpdateTarget.Plugin ? OwnerNotificationKind.PluginUpdate : OwnerNotificationKind.General);
         return true;
     }
 

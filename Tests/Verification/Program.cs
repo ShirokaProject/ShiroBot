@@ -238,6 +238,10 @@ switch (args)
         PluginMigrationVerification.Run(migrationManifest);
         return;
     }
+    case ["--api-access"]:
+        await ApiAccessGuardVerification.RunAsync();
+        return;
+
     case ["--avalonia-unload"]:
         await PluginInteropVerification.VerifyAvaloniaUnloadAsync();
         return;
@@ -291,6 +295,7 @@ await PluginDashboardVerification.RunAsync();
 await PluginWebPageVerification.RunAsync();
 await PluginWebSafetyVerification.RunAsync();
 await ContactDirectoryVerification.RunAsync();
+await ApiAccessGuardVerification.RunAsync();
 ContextForwardingVerification.Run();
 if (args is not ["--without-adapter-reload-isolation"])
     await AdapterReloadIsolationVerification.RunAsync();
@@ -868,7 +873,7 @@ Console.WriteLine("Adapter config apply and rollback verification passed.");
 
     // Owners answer the update notification by quote-replying instead of typing a console command.
     var notifications = new List<(string Text, OwnerReplyHandler? OnReply)>();
-    Updater.Initialize((text, onReply, _) =>
+    Updater.Initialize((text, onReply, _, _) =>
     {
         notifications.Add((text, onReply));
         return Task.CompletedTask;
@@ -913,7 +918,7 @@ Console.WriteLine("Adapter config apply and rollback verification passed.");
     }
     finally
     {
-        Updater.Initialize((_, _, _) => Task.CompletedTask);
+        Updater.Initialize((_, _, _, _) => Task.CompletedTask);
     }
 
     Console.WriteLine("Owner reply update confirmation verification passed.");

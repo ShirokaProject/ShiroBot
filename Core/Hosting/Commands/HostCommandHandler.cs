@@ -6,11 +6,14 @@ using ShiroBot.Adapters;
 using ShiroBot.Components.Reloading;
 using ShiroBot.Configuration;
 using ShiroBot.Hosting.Events;
+using ShiroBot.Hosting.Http;
 using ShiroBot.Hosting.Runtime;
 using ShiroBot.Plugins;
 using ShiroBot.SDK.Plugin;
 using ShiroBot.Update;
 using CH = ShiroBot.Terminal.ConsoleOutput;
+
+using ShiroBot.Hosting.Http;
 
 namespace ShiroBot.Hosting.Commands;
 
@@ -24,7 +27,8 @@ internal sealed partial class HostCommandHandler(
     ComponentReloadCoordinator reloadCoordinator,
     AdapterPackageManager adapterPackages,
     HostRuntimeState runtimeState,
-    HostPowerControl powerControl)
+    HostPowerControl powerControl,
+    ApiAccessGuard? accessGuard = null)
 {
     private static readonly IReadOnlyList<CH.ConsoleCommandOption> ConsoleCommands =
     [
@@ -32,7 +36,7 @@ internal sealed partial class HostCommandHandler(
         new("adapter", "适配器: list|market|refresh|install|create|start|stop|reload|config|remove|actions|action"),
         new("update", "检查或更新主程序"),
         new("restart", "重启程序"),
-        new("api", "显示或设置 API 鉴权信息"),
+        new("api", "API 鉴权: token|bans|unban"),
         new("dashboard", "在浏览器中打开 Dashboard（自动登录）"),
         new("path", "打开当前程序目录"),
         new("log", "切换日志输出"),
@@ -137,8 +141,26 @@ internal sealed partial class HostCommandHandler(
     {
         if (splitInput.Length == 1) return BuildApiInfoText();
 
+        if (string.Equals(splitInput[1], "bans", StringComparison.OrdinalIgnoreCase))
+        {
+            var bans = accessGuard?.GetBans() ?? [];
+            return bans.Count == 0
+                ? "当前没有被封禁的地址。"
+                : string.Join(Environment.NewLine, bans.Select(ban =>
+                    $"{ban.Address}  至 {ban.Until.ToLocalTime():yyyy-MM-dd HH:mm} 解除"));
+        }
+
+        if (string.Equals(splitInput[1], "unban", StringComparison.OrdinalIgnoreCase))
+        {
+            if (accessGuard is null) return "API 服务未启用，没有封禁记录。";
+            System.Net.IPAddress? address = null;
+            if (splitInput.Length >= 3 && !System.Net.IPAddress.TryParse(splitInput[2], out address))
+                return "不是有效的 IP 地址: " + splitInput[2];
+            return $"已解除 {accessGuard.Unban(address)} 个封禁。";
+        }
+
         if (!string.Equals(splitInput[1], "token", StringComparison.OrdinalIgnoreCase))
-            return "用法: api | api token | api token <密钥>";
+            return "用法: api | api token [密钥] | api bans | api unban [IP]";
 
         coreConfig.Api.Token = splitInput.Length >= 3
             ? splitInput[2]

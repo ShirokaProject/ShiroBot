@@ -37,8 +37,9 @@ internal sealed class AutoUpdateRunner(
     HostUpdateResume hostUpdateResume)
 {
     // Runs never overlap: the scheduler starts the next one only after this one returns.
-    private readonly List<string> _report = [];
-    private readonly List<string> _updated = [];
+    // Each line carries its kind, so the summary leaves out the kinds whose notifications are turned off.
+    private readonly List<(OwnerNotificationKind Kind, string Text)> _report = [];
+    private readonly List<(OwnerNotificationKind Kind, string Text)> _updated = [];
 
     // Set while resuming after a restart, so the summary leads with how the restart went.
     private string? _hostLine;
@@ -139,11 +140,11 @@ internal sealed class AutoUpdateRunner(
             }
 
             if (running is not null && !Updater.IsNewerVersion(item.To, running))
-                Updated(item.Label, item.From, running);
+                Updated(item.Label, item.From, running, KindOf(item));
             else if (running is not null)
-                Report($"{item.Label} 替换为 {item.To} 失败，仍是 {running}，下次启动会重试，详情见宿主日志。", true);
+                Report($"{item.Label} 替换为 {item.To} 失败，仍是 {running}，下次启动会重试，详情见宿主日志。", true, KindOf(item));
             else
-                Report($"{item.Label} {item.To} 加载失败: {loadError ?? "请检查宿主日志。"}", true);
+                Report($"{item.Label} {item.To} 加载失败: {loadError ?? "请检查宿主日志。"}", true, KindOf(item));
         }
     }
 
@@ -161,7 +162,7 @@ internal sealed class AutoUpdateRunner(
         if (pending.Count == 0 && (retained.Count == 0 || !config.Update.RestartOnPending))
         {
             if (retained.Count > 0)
-                Report($"{retainedNames} 的旧版本程序集未能释放，新版本已在运行，建议重启宿主释放内存。", true);
+                Report($"{retainedNames} 的旧版本程序集未能释放，新版本已在运行，建议重启宿主释放内存。", true, OwnerNotificationKind.PluginUpdate);
             BotLog.Info("自动更新完成。");
             await SendReportAsync(cancellationToken).ConfigureAwait(false);
             return;
@@ -175,17 +176,17 @@ internal sealed class AutoUpdateRunner(
             if (!config.Update.RestartOnPending)
             {
                 if (retained.Count > 0)
-                    Report($"{retainedNames} 的旧版本程序集未能释放，新版本已在运行，建议重启宿主释放内存。", true);
-                Report($"{names} 无法热替换，新版本已暂存，需要重启宿主完成更新，重启后会发送更新结果。", true);
+                    Report($"{retainedNames} 的旧版本程序集未能释放，新版本已在运行，建议重启宿主释放内存。", true, OwnerNotificationKind.PluginUpdate);
+                Report($"{names} 无法热替换，新版本已暂存，需要重启宿主完成更新，重启后会发送更新结果。", true, KindOf(pending));
                 await SendReportAsync(cancellationToken).ConfigureAwait(false);
                 return;
             }
 
-            Report($"{names} 无法热替换，新版本已暂存，正在重启宿主完成更新…", true);
+            Report($"{names} 无法热替换，新版本已暂存，正在重启宿主完成更新…", true, KindOf(pending));
         }
 
         if (retained.Count > 0)
-            Report($"{retainedNames} 的旧版本程序集未能释放，新版本已在运行，正在重启宿主释放内存…", true);
+            Report($"{retainedNames} 的旧版本程序集未能释放，新版本已在运行，正在重启宿主释放内存…", true, OwnerNotificationKind.PluginUpdate);
         await SendReportAsync(cancellationToken).ConfigureAwait(false);
         var restart = powerControl.Restart();
         if (restart.Ok) return;
@@ -198,27 +199,42 @@ internal sealed class AutoUpdateRunner(
     ///     True when this update is a major upgrade that must be applied by hand. The owners hear about each skipped
     ///     version once; later runs only log it.
     /// </summary>
-    private bool SkipMajor(string key, string label, string current, string latest)
+    private bool SkipMajor(string key, string label, string current, string latest, OwnerNotificationKind kind)
     {
         if (!config.Update.SkipMajor || !AutoUpdatePolicy.IsMajorUpgrade(current, latest)) return false;
         var message = $"{label} 有新的大版本 {current} → {latest}，可能包含不兼容的变化，未自动更新，请确认后手动更新。";
-        if (skippedMajors.ShouldNotify(key, latest)) Report(message, true);
+        if (skippedMajors.ShouldNotify(key, latest)) Report(message, true, kind);
         else BotLog.Info(message);
         return true;
     }
 
-    private void Report(string message, bool warning = false)
+    private void Report(string message, bool warning = false,
+        OwnerNotificationKind kind = OwnerNotificationKind.General)
     {
         if (warning) BotLog.Warning(message);
         else BotLog.Info(message);
-        _report.Add(message);
+        _report.Add((kind, message));
     }
 
     /// <summary>Records a plugin or adapter that is now running its new version.</summary>
-    private void Updated(string label, string from, string to)
+    private void Updated(string label, string from, string to, OwnerNotificationKind kind)
     {
         BotLog.Info($"{label} 已从 {from} 更新到 {to}");
-        _updated.Add($"{label} {from} → {to}");
+        _updated.Add((kind, $"{label} {from} → {to}"));
+    }
+
+    private static OwnerNotificationKind KindOf(StagedComponentUpdate item)
+    {
+        return item.Kind == StagedComponentUpdate.Adapter
+            ? OwnerNotificationKind.AdapterUpdate
+            : OwnerNotificationKind.PluginUpdate;
+    }
+
+    // A restart for staged plugins and adapters together is reported when either kind is on.
+    private static OwnerNotificationKind KindOf(IReadOnlyCollection<StagedComponentUpdate> items)
+    {
+        var kinds = items.Select(KindOf).Distinct().ToArray();
+        return kinds.Length == 1 ? kinds[0] : OwnerNotificationKind.General;
     }
 
     private void ResetReport()
@@ -237,24 +253,33 @@ internal sealed class AutoUpdateRunner(
     /// </summary>
     private async Task SendReportAsync(CancellationToken cancellationToken)
     {
-        if (_hostLine is null && _updated.Count == 0 && _report.Count == 0) return;
+        // Lines of kinds turned off in [notifications] are left out; with nothing left, nothing is sent.
+        var hostLine = OwnerNotifier.IsEnabled(config, OwnerNotificationKind.HostUpdate) ? _hostLine : null;
+        var hostNotes = hostLine is null ? null : _hostNotes;
+        var updated = _updated.Where(line => OwnerNotifier.IsEnabled(config, line.Kind)).Select(line => line.Text)
+            .ToArray();
+        var report = _report.Where(line => OwnerNotifier.IsEnabled(config, line.Kind)).Select(line => line.Text)
+            .ToArray();
+        var updatedHeading = _updatedHeading;
+        var failedHeading = _failedHeading;
+        ResetReport();
+        if (hostLine is null && updated.Length == 0 && report.Length == 0) return;
         var lines = new List<string> { "【ShiroBot 自动更新】" };
-        if (_hostLine is not null) lines.Add(_hostLine);
-        if (_hostNotes is not null) lines.Add("更新内容：\n" + _hostNotes);
-        if (_updated.Count > 0)
+        if (hostLine is not null) lines.Add(hostLine);
+        if (hostNotes is not null) lines.Add("更新内容：\n" + hostNotes);
+        if (updated.Length > 0)
         {
-            lines.Add(_updatedHeading);
-            lines.AddRange(_updated.Select(line => "· " + line));
+            lines.Add(updatedHeading);
+            lines.AddRange(updated.Select(line => "· " + line));
         }
 
-        if (_report.Count > 0)
+        if (report.Length > 0)
         {
             if (lines.Count > 1) lines.Add("另外：");
-            else if (_failedHeading is not null) lines.Add(_failedHeading);
-            lines.AddRange(_report.Select(line => "· " + line));
+            else if (failedHeading is not null) lines.Add(failedHeading);
+            lines.AddRange(report.Select(line => "· " + line));
         }
 
-        ResetReport();
         await notifyOwners(string.Join("\n", lines), null, cancellationToken).ConfigureAwait(false);
     }
 
@@ -277,10 +302,10 @@ internal sealed class AutoUpdateRunner(
                     cancellationToken: cancellationToken).ConfigureAwait(false);
                 if (update is null) continue;
                 if (SkipMajor("plugin:" + plugin.Name, "插件 " + plugin.Name, plugin.Version,
-                        update.LatestVersion)) continue;
+                        update.LatestVersion, OwnerNotificationKind.PluginUpdate)) continue;
                 if (string.IsNullOrWhiteSpace(update.AssetDownloadUrl) || string.IsNullOrWhiteSpace(update.AssetName))
                 {
-                    Report($"插件 {plugin.Name} 有新版本 {update.LatestVersion}，但 release 中没有可用的 zip 或 dll 插件包，已跳过。", true);
+                    Report($"插件 {plugin.Name} 有新版本 {update.LatestVersion}，但 release 中没有可用的 zip 或 dll 插件包，已跳过。", true, OwnerNotificationKind.PluginUpdate);
                     continue;
                 }
 
@@ -292,7 +317,7 @@ internal sealed class AutoUpdateRunner(
                     // What the host now runs, not the release tag: the two can differ.
                     var running = pluginManager.GetLoadedPluginSnapshot().FirstOrDefault(loaded =>
                         string.Equals(loaded.Name, plugin.Name, StringComparison.OrdinalIgnoreCase))?.Version;
-                    Updated("插件 " + plugin.Name, plugin.Version, running ?? update.LatestVersion);
+                    Updated("插件 " + plugin.Name, plugin.Version, running ?? update.LatestVersion, OwnerNotificationKind.PluginUpdate);
                     if (result.AssemblyRetained) retained.Add("插件 " + plugin.Name);
                     continue;
                 }
@@ -304,7 +329,7 @@ internal sealed class AutoUpdateRunner(
             }
             catch (Exception ex) when (!IsCancellation(ex, cancellationToken))
             {
-                Report($"插件 {plugin.Name} 自动更新失败: {ex.Message}", true);
+                Report($"插件 {plugin.Name} 自动更新失败: {ex.Message}", true, OwnerNotificationKind.PluginUpdate);
             }
         }
     }
@@ -321,7 +346,7 @@ internal sealed class AutoUpdateRunner(
         catch (Exception ex) when (!IsCancellation(ex, cancellationToken))
         {
             // The host update below does not depend on the adapter market being reachable.
-            Report("适配器市场读取失败，本次未检查适配器更新: " + ex.Message, true);
+            Report("适配器市场读取失败，本次未检查适配器更新: " + ex.Message, true, OwnerNotificationKind.AdapterUpdate);
             return;
         }
 
@@ -341,10 +366,10 @@ internal sealed class AutoUpdateRunner(
                              Updater.IsNewerVersion(version, package.Version);
             if (!hasRelease) continue;
             var latest = entry!["release"]!["version"]!.GetValue<string>();
-            if (SkipMajor("adapter:" + package.Id, "适配器 " + package.Id, package.Version, latest)) continue;
+            if (SkipMajor("adapter:" + package.Id, "适配器 " + package.Id, package.Version, latest, OwnerNotificationKind.AdapterUpdate)) continue;
             if (MarketRelease.From(entry) is not { } release)
             {
-                Report($"适配器 {package.Id} 有新版本 {entry["release"]!["version"]}，但市场中没有可下载的包，已跳过。", true);
+                Report($"适配器 {package.Id} 有新版本 {entry["release"]!["version"]}，但市场中没有可下载的包，已跳过。", true, OwnerNotificationKind.AdapterUpdate);
                 continue;
             }
 
@@ -363,16 +388,16 @@ internal sealed class AutoUpdateRunner(
                 }
                 else if (outcome.Result!.StartError is { } startError)
                 {
-                    Report($"适配器 {package.Id} 已更新到 {probe.Version}，但启动失败: {startError}", true);
+                    Report($"适配器 {package.Id} 已更新到 {probe.Version}，但启动失败: {startError}", true, OwnerNotificationKind.AdapterUpdate);
                 }
                 else
                 {
-                    Updated("适配器 " + package.Id, package.Version, probe.Version);
+                    Updated("适配器 " + package.Id, package.Version, probe.Version, OwnerNotificationKind.AdapterUpdate);
                 }
             }
             catch (Exception ex) when (!IsCancellation(ex, cancellationToken))
             {
-                Report($"适配器 {package.Id} 自动更新失败: {ex.Message}", true);
+                Report($"适配器 {package.Id} 自动更新失败: {ex.Message}", true, OwnerNotificationKind.AdapterUpdate);
             }
         }
     }
@@ -385,10 +410,10 @@ internal sealed class AutoUpdateRunner(
             var check = await HostSelfUpdater.CheckAsync(config.HostUpdateRepository, cancellationToken)
                 .ConfigureAwait(false);
             if (!check.UpdateAvailable) return false;
-            if (SkipMajor("host", "主程序", check.CurrentVersion, check.LatestVersion ?? "")) return false;
+            if (SkipMajor("host", "主程序", check.CurrentVersion, check.LatestVersion ?? "", OwnerNotificationKind.HostUpdate)) return false;
             if (!check.CanApply)
             {
-                Report($"主程序有新版本 {check.LatestVersion}，但无法自动更新: {check.Reason}", true);
+                Report($"主程序有新版本 {check.LatestVersion}，但无法自动更新: {check.Reason}", true, OwnerNotificationKind.HostUpdate);
                 return false;
             }
 
@@ -396,7 +421,7 @@ internal sealed class AutoUpdateRunner(
             // outcome and updates plugins and adapters from there.
             var resumes = config.Update.Plugins || config.Update.Adapters;
             Report($"主程序 {check.CurrentVersion} → {check.LatestVersion}，正在更新并重启" +
-                   (resumes ? "，插件和适配器会在重启后一起更新…" : "…"));
+                   (resumes ? "，插件和适配器会在重启后一起更新…" : "…"), false, OwnerNotificationKind.HostUpdate);
             await SendReportAsync(cancellationToken).ConfigureAwait(false);
             hostUpdateResume.BeginHostUpdate(check.CurrentVersion, check.LatestVersion!, check.ReleaseNotes,
                 check.ReleaseUrl);
@@ -409,13 +434,13 @@ internal sealed class AutoUpdateRunner(
             }
 
             hostUpdateResume.CancelHostUpdate();
-            Report("主程序自动更新失败: " + result.Message, true);
+            Report("主程序自动更新失败: " + result.Message, true, OwnerNotificationKind.HostUpdate);
             return false;
         }
         catch (Exception ex) when (!IsCancellation(ex, cancellationToken))
         {
             hostUpdateResume.CancelHostUpdate();
-            Report("主程序自动更新失败: " + ex.Message, true);
+            Report("主程序自动更新失败: " + ex.Message, true, OwnerNotificationKind.HostUpdate);
             return false;
         }
     }

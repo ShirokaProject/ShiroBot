@@ -19,7 +19,8 @@ internal sealed partial class HostHttpServer(
     IOptions<ApiHostConfig> options,
     IEnumerable<IHostApiEndpoints> endpoints,
     WebHostContext webHostContext,
-    HostHttpServer.DiagnosticsEndpoints diagnostics) : IHostedService, IAsyncDisposable
+    HostHttpServer.DiagnosticsEndpoints diagnostics,
+    ApiAccessGuard? accessGuard = null) : IHostedService, IAsyncDisposable
 {
     private const string ApiCorsPolicyName = "ShiroBotApiCors";
     private const string DisabledPluginSuffix = ".disable";
@@ -79,9 +80,24 @@ internal sealed partial class HostHttpServer(
             var api = app.MapGroup("/api/v1");
             api.AddEndpointFilter(async (context, next) =>
             {
-                if (!IsAuthorized(context.HttpContext, options.Value))
+                var http = context.HttpContext;
+                var client = accessGuard?.ResolveClientAddress(http);
+                if (client is not null && accessGuard!.GetBanEnd(client) is { } until)
+                    return Results.Json(new ApiError("banned",
+                            $"API 密钥错误次数过多，此地址已被暂时禁止访问，{until.ToLocalTime():yyyy-MM-dd HH:mm} 后解除。"),
+                        statusCode: StatusCodes.Status403Forbidden);
+
+                var key = CheckApiKey(http, options.Value);
+                var userAgent = http.Request.Headers.UserAgent.ToString();
+                if (key != ApiKeyCheck.Valid)
+                {
+                    // A request without a key is not a guess at it, so only a wrong key counts towards a ban.
+                    if (key == ApiKeyCheck.Wrong && client is not null) accessGuard!.RecordFailure(client, userAgent);
                     return Results.Json(new ApiError("unauthorized", "Missing or invalid API key."),
                         statusCode: StatusCodes.Status401Unauthorized);
+                }
+
+                if (client is not null) _ = accessGuard!.RecordSuccess(client, userAgent);
                 return await next(context).ConfigureAwait(false);
             });
             foreach (var module in endpoints) module.Map(api);
@@ -187,10 +203,22 @@ internal sealed partial class HostHttpServer(
         }
     }
 
+    private enum ApiKeyCheck
+    {
+        Missing,
+        Wrong,
+        Valid
+    }
+
     private static bool IsAuthorized(HttpContext context, ApiHostConfig config)
     {
+        return CheckApiKey(context, config) == ApiKeyCheck.Valid;
+    }
+
+    private static ApiKeyCheck CheckApiKey(HttpContext context, ApiHostConfig config)
+    {
         var expected = config.Token;
-        if (string.IsNullOrWhiteSpace(expected)) return false;
+        if (string.IsNullOrWhiteSpace(expected)) return ApiKeyCheck.Missing;
 
         var authorization = context.Request.Headers.Authorization.ToString();
         if (!authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
@@ -203,12 +231,13 @@ internal sealed partial class HostHttpServer(
                         ? token.ToString()
                         : string.Empty;
 
-            return !string.IsNullOrWhiteSpace(queryKey) && FixedTimeEquals(queryKey, expected);
+            if (string.IsNullOrWhiteSpace(queryKey)) return ApiKeyCheck.Missing;
+            return FixedTimeEquals(queryKey, expected) ? ApiKeyCheck.Valid : ApiKeyCheck.Wrong;
         }
 
         var provided = authorization["Bearer ".Length..].Trim();
-
-        return FixedTimeEquals(provided, expected);
+        if (provided.Length == 0) return ApiKeyCheck.Missing;
+        return FixedTimeEquals(provided, expected) ? ApiKeyCheck.Valid : ApiKeyCheck.Wrong;
     }
 
     private static bool IsBearerAuthorized(HttpContext context, ApiHostConfig config)

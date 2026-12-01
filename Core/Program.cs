@@ -323,6 +323,12 @@ public static class Program
             services.AddSingleton(powerControl);
             services.AddSingleton(coreConfig);
             services.AddSingleton<OwnerNotify>(ownerNotifier.NotifyAsync);
+            // Wrong-key bans, the 登录 log and new-device notices for every /api/v1 request.
+            services.AddSingleton(ownerNotifier);
+            services.AddSingleton(new ApiAccessGuard(coreConfig.Api, logHub,
+                Path.Combine(BasePath, "cache", "api-known-devices.json"),
+                (text, token) => ownerNotifier.NotifyAsync(text, null, token, OwnerNotificationKind.NewLogin)));
+            services.AddSingleton<IHostApiEndpoints, HostHttpServer.SecurityEndpoints>();
             services.AddSingleton(new SkippedMajorNotices(
                 Path.Combine(BasePath, "cache", "auto-update-skipped-major.json")));
             services.AddSingleton(new HostUpdateResume(

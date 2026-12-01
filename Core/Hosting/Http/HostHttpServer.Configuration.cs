@@ -214,6 +214,39 @@ internal sealed partial class HostHttpServer
                     : throw new InvalidOperationException("update.time 必须是 HH:mm 格式的时间，例如 02:00。");
         }
 
+        // [notifications]: one switch per kind
+        bool?[] notificationSwitches = [null, null, null, null];
+        string[] notificationKeys = ["host_updates", "plugin_updates", "adapter_updates", "new_logins"];
+        if (patch.TryGetProperty("notifications", out var notificationsPatch))
+        {
+            if (notificationsPatch.ValueKind != JsonValueKind.Object)
+                throw new InvalidOperationException("notifications 必须是对象。");
+            for (var i = 0; i < notificationKeys.Length; i++)
+                if (notificationsPatch.TryGetProperty(notificationKeys[i], out var value))
+                    notificationSwitches[i] = value.ValueKind is JsonValueKind.True or JsonValueKind.False
+                        ? value.GetBoolean()
+                        : throw new InvalidOperationException($"notifications.{notificationKeys[i]} 必须是布尔值。");
+        }
+
+        // [api] wrong-key bans
+        bool? banEnabled = null;
+        int? banMaxFailures = null, banFindMinutes = null, banMinutes = null;
+        string[]? banIgnore = null, trustedProxies = null;
+        if (patch.TryGetProperty("api", out var banPatch) && banPatch.ValueKind == JsonValueKind.Object)
+        {
+            if (banPatch.TryGetProperty("ban_enabled", out var enabledPatch))
+                banEnabled = enabledPatch.ValueKind is JsonValueKind.True or JsonValueKind.False
+                    ? enabledPatch.GetBoolean()
+                    : throw new InvalidOperationException("api.ban_enabled 必须是布尔值。");
+            banMaxFailures = ReadRange(banPatch, "ban_max_failures", "封禁前允许错误次数", 1, 1000);
+            banFindMinutes = ReadRange(banPatch, "ban_find_minutes", "统计时间", 1, 1440);
+            banMinutes = ReadRange(banPatch, "ban_minutes", "封禁时长", 1, 525600);
+            if (TryGetStringArray(banPatch, "ban_ignore", out var ignore))
+                banIgnore = NormalizeAddressRanges(ignore, "不封禁的地址");
+            if (TryGetStringArray(banPatch, "trusted_proxies", out var proxies))
+                trustedProxies = NormalizeAddressRanges(proxies, "可信反向代理");
+        }
+
         // [api] addresses: a listen address the server cannot bind stops the host from starting at all, and
         // then the Dashboard cannot reach it to undo the change, so both lists are checked before anything is saved.
         string[]? listenUrls = null;
@@ -266,6 +299,10 @@ internal sealed partial class HostHttpServer
         if (TryGetBool(patch, "owner_notifications", out var ownerNotifications))
             configManager.SetConfigValue(configPath, "owner_notifications", ownerNotifications);
 
+        for (var i = 0; i < notificationKeys.Length; i++)
+            if (notificationSwitches[i] is { } notificationEnabled)
+                configManager.SetConfigValue(configPath, "notifications." + notificationKeys[i], notificationEnabled);
+
         if (updatePatch.ValueKind == JsonValueKind.Object)
         {
             foreach (var key in (string[])["plugins", "adapters", "host", "skip_major", "restart_on_pending"])
@@ -317,9 +354,77 @@ internal sealed partial class HostHttpServer
             configManager.SetConfigValue(configPath, "api.public_base_url", publicBaseUrls);
         }
 
+        // Applied to the running guard at once, so a ban setting does not wait for the file watcher.
+        if (banEnabled is { } bansOn)
+        {
+            currentApiConfig.BanEnabled = bansOn;
+            configManager.SetConfigValue(configPath, "api.ban_enabled", bansOn);
+        }
+
+        if (banMaxFailures is { } maxFailures)
+        {
+            currentApiConfig.BanMaxFailures = maxFailures;
+            configManager.SetConfigValue(configPath, "api.ban_max_failures", maxFailures);
+        }
+
+        if (banFindMinutes is { } findMinutes)
+        {
+            currentApiConfig.BanFindMinutes = findMinutes;
+            configManager.SetConfigValue(configPath, "api.ban_find_minutes", findMinutes);
+        }
+
+        if (banMinutes is { } minutes)
+        {
+            currentApiConfig.BanMinutes = minutes;
+            configManager.SetConfigValue(configPath, "api.ban_minutes", minutes);
+        }
+
+        if (banIgnore is not null)
+        {
+            currentApiConfig.BanIgnore = banIgnore;
+            configManager.SetConfigValue(configPath, "api.ban_ignore", banIgnore);
+        }
+
+        if (trustedProxies is not null)
+        {
+            currentApiConfig.TrustedProxies = trustedProxies;
+            configManager.SetConfigValue(configPath, "api.trusted_proxies", trustedProxies);
+        }
+
         if (!TryGetString(apiPatch, "token", out var token)) return;
         currentApiConfig.Token = token;
         configManager.SetConfigValue(configPath, "api.token", token);
+    }
+
+    private static int? ReadRange(JsonElement patch, string key, string label, int min, int max)
+    {
+        if (!patch.TryGetProperty(key, out var value)) return null;
+        return value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var number) && number >= min &&
+               number <= max
+            ? number
+            : throw new InvalidOperationException($"{label}必须是 {min}–{max} 的整数。");
+    }
+
+    /// <summary>Trimmed, distinct IP addresses or CIDR ranges, or an error naming the first one that is neither.</summary>
+    internal static string[] NormalizeAddressRanges(IEnumerable<string> values, string label)
+    {
+        var result = new List<string>();
+        foreach (var raw in values)
+        {
+            var value = raw.Trim();
+            if (value.Length == 0) continue;
+            var slash = value.IndexOf('/');
+            var valid = slash < 0
+                ? System.Net.IPAddress.TryParse(value, out _)
+                : System.Net.IPAddress.TryParse(value[..slash], out var network) &&
+                  int.TryParse(value[(slash + 1)..], out var prefix) && prefix >= 0 &&
+                  prefix <= network.GetAddressBytes().Length * 8;
+            if (!valid)
+                throw new InvalidOperationException($"{label}中的「{value}」不是有效的 IP 地址或网段（例如 192.168.1.0/24）。");
+            if (!result.Contains(value, StringComparer.OrdinalIgnoreCase)) result.Add(value);
+        }
+
+        return [.. result];
     }
 
     /// <summary>

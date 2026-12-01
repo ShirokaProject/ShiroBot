@@ -1,0 +1,321 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Http;
+using ShiroBot.Configuration;
+using ShiroBot.Hosting.Context;
+using ShiroBot.Hosting.Logging;
+
+namespace ShiroBot.Hosting.Http;
+
+/// <summary>
+///     Watches API key use. A client IP that sends wrong keys too often is refused for a while (like fail2ban);
+///     sign-ins and failures go to the 登录 log; a device (IP and User-Agent) never seen before is reported to the
+///     owners. Bans live in memory and end with the process.
+/// </summary>
+internal sealed class ApiAccessGuard
+{
+    internal const string LogSource = "login";
+
+    // Requests of one client closer together than this are one sign-in, not one per poll.
+    internal static readonly TimeSpan SessionGap = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan KnownDeviceRetention = TimeSpan.FromDays(180);
+    private const int MaxKnownDevices = 500;
+
+    private readonly ApiHostConfig _config;
+    private readonly HostLogHub _logs;
+    private readonly TimeProvider _clock;
+    private readonly string? _knownDevicesPath;
+    private readonly Func<string, CancellationToken, Task> _notifyNewDevice;
+    private readonly Lock _lock = new();
+    private readonly Dictionary<IPAddress, Queue<DateTimeOffset>> _failures = [];
+    private readonly ConcurrentDictionary<IPAddress, DateTimeOffset> _bans = new();
+    private readonly Dictionary<string, DateTimeOffset> _sessions = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, KnownDevice> _knownDevices;
+
+    public ApiAccessGuard(ApiHostConfig config, HostLogHub logs, string? knownDevicesPath,
+        Func<string, CancellationToken, Task> notifyNewDevice, TimeProvider? clock = null)
+    {
+        _config = config;
+        _logs = logs;
+        _clock = clock ?? TimeProvider.System;
+        _knownDevicesPath = knownDevicesPath;
+        _notifyNewDevice = notifyNewDevice;
+        _knownDevices = LoadKnownDevices(knownDevicesPath);
+        logs.RegisterSource(LogSource, "API 密钥登录、错误和封禁记录", "登录");
+    }
+
+    /// <summary>The address the request came from; behind a trusted proxy, the client it forwarded for.</summary>
+    public IPAddress ResolveClientAddress(HttpContext context)
+    {
+        var peer = Normalize(context.Connection.RemoteIpAddress ?? IPAddress.None);
+        if (!Matches(peer, _config.TrustedProxies)) return peer;
+
+        // The right-most address not added by a trusted proxy is the client; anything left of it can be forged.
+        var forwarded = context.Request.Headers["X-Forwarded-For"].ToString()
+            .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        for (var i = forwarded.Length - 1; i >= 0; i--)
+        {
+            if (!TryParseAddress(forwarded[i], out var address)) return peer;
+            if (!Matches(address, _config.TrustedProxies)) return address;
+        }
+
+        return forwarded.Length > 0 && TryParseAddress(forwarded[0], out var first) ? first : peer;
+    }
+
+    /// <summary>When the address is banned, the time the ban ends.</summary>
+    public DateTimeOffset? GetBanEnd(IPAddress address)
+    {
+        if (!_config.BanEnabled || !_bans.TryGetValue(address, out var until)) return null;
+        if (until > _clock.GetUtcNow()) return until;
+        _bans.TryRemove(new KeyValuePair<IPAddress, DateTimeOffset>(address, until));
+        return null;
+    }
+
+    /// <summary>A request with a key that did not match. Bans the address once it has failed too often.</summary>
+    public void RecordFailure(IPAddress address, string? userAgent)
+    {
+        var now = _clock.GetUtcNow();
+        var device = DescribeUserAgent(userAgent);
+        if (!_config.BanEnabled || Matches(address, _config.BanIgnore))
+        {
+            _logs.Record(LogSource, "warning", $"密钥错误：{address}，{device}");
+            return;
+        }
+
+        int count;
+        lock (_lock)
+        {
+            if (!_failures.TryGetValue(address, out var times)) _failures[address] = times = new Queue<DateTimeOffset>();
+            var window = TimeSpan.FromMinutes(Math.Max(1, _config.BanFindMinutes));
+            while (times.Count > 0 && now - times.Peek() > window) times.Dequeue();
+            times.Enqueue(now);
+            count = times.Count;
+            if (count >= Math.Max(1, _config.BanMaxFailures))
+            {
+                times.Clear();
+                _failures.Remove(address);
+                var until = now + TimeSpan.FromMinutes(Math.Max(1, _config.BanMinutes));
+                _bans[address] = until;
+                _logs.Record(LogSource, "error",
+                    $"已封禁 {address}：{_config.BanFindMinutes} 分钟内密钥错误 {count} 次，" +
+                    $"至 {until.ToLocalTime():yyyy-MM-dd HH:mm} 解除（{device}）");
+                return;
+            }
+
+            PruneFailures(now, window);
+        }
+
+        _logs.Record(LogSource, "warning",
+            $"密钥错误：{address}，{device}（{_config.BanFindMinutes} 分钟内第 {count} 次，{_config.BanMaxFailures} 次后封禁）");
+    }
+
+    /// <summary>
+    ///     A request with the right key. Logs a sign-in once per session of a client and reports a device never seen
+    ///     before. Returns the notification task, if one was started, for tests.
+    /// </summary>
+    public Task RecordSuccess(IPAddress address, string? userAgent)
+    {
+        var now = _clock.GetUtcNow();
+        var device = DescribeUserAgent(userAgent);
+        var key = DeviceKey(address, userAgent);
+        bool newDevice;
+        lock (_lock)
+        {
+            _failures.Remove(address);
+            if (_sessions.TryGetValue(key, out var last) && now - last < SessionGap)
+            {
+                _sessions[key] = now;
+                return Task.CompletedTask;
+            }
+
+            _sessions[key] = now;
+            if (_sessions.Count > 1000)
+                foreach (var stale in _sessions.Where(pair => now - pair.Value >= SessionGap).Select(pair => pair.Key)
+                             .ToArray())
+                    _sessions.Remove(stale);
+
+            newDevice = !_knownDevices.ContainsKey(key);
+            _knownDevices[key] = new KnownDevice(address.ToString(), device,
+                newDevice ? now : _knownDevices[key].FirstSeen, now);
+            SaveKnownDevices(now);
+        }
+
+        _logs.Record(LogSource, "info", $"登录成功：{address}，{device}{(newDevice ? "（新设备）" : "")}");
+        if (!newDevice) return Task.CompletedTask;
+        return NotifyAsync(
+            $"【ShiroBot 安全提醒】新设备登录了宿主 API\n时间：{now.ToLocalTime():yyyy-MM-dd HH:mm:ss}\nIP：{address}\n设备：{device}\n" +
+            "不是你本人的话，请在控制台执行 api token 更换 API 密钥。");
+    }
+
+    /// <summary>Lifts bans: one address, or every one when it is null. Returns how many were lifted.</summary>
+    public int Unban(IPAddress? address)
+    {
+        lock (_lock)
+        {
+            if (address is not null)
+            {
+                _failures.Remove(address);
+                return _bans.TryRemove(address, out _) ? 1 : 0;
+            }
+
+            var count = _bans.Count;
+            _bans.Clear();
+            _failures.Clear();
+            return count;
+        }
+    }
+
+    public IReadOnlyList<(IPAddress Address, DateTimeOffset Until)> GetBans()
+    {
+        var now = _clock.GetUtcNow();
+        return [.. _bans.Where(pair => pair.Value > now).Select(pair => (pair.Key, pair.Value)).OrderBy(ban => ban.Value)];
+    }
+
+    private async Task NotifyAsync(string text)
+    {
+        try
+        {
+            await _notifyNewDevice(text, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logs.Record(LogSource, "warning", "新设备登录通知发送失败: " + ex.Message);
+        }
+    }
+
+    private void PruneFailures(DateTimeOffset now, TimeSpan window)
+    {
+        if (_failures.Count <= 1000) return;
+        foreach (var (address, times) in _failures.ToArray())
+            if (times.Count == 0 || now - times.Last() > window)
+                _failures.Remove(address);
+    }
+
+    // Only a hash of the address and browser is kept, not the raw User-Agent, as the key.
+    private static string DeviceKey(IPAddress address, string? userAgent)
+    {
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(address + "\n" + (userAgent ?? string.Empty).Trim()));
+        return Convert.ToHexStringLower(bytes, 0, 16);
+    }
+
+    /// <summary>A short, readable description of a User-Agent, e.g. "Chrome · macOS".</summary>
+    internal static string DescribeUserAgent(string? userAgent)
+    {
+        if (string.IsNullOrWhiteSpace(userAgent)) return "未知客户端";
+        var ua = userAgent;
+        var browser =
+            ua.Contains("Edg/", StringComparison.Ordinal) ? "Edge" :
+            ua.Contains("OPR/", StringComparison.Ordinal) ? "Opera" :
+            ua.Contains("Firefox/", StringComparison.Ordinal) ? "Firefox" :
+            ua.Contains("Chrome/", StringComparison.Ordinal) ? "Chrome" :
+            ua.Contains("Safari/", StringComparison.Ordinal) ? "Safari" :
+            ua.StartsWith("curl/", StringComparison.OrdinalIgnoreCase) ? "curl" :
+            ua.Contains("python", StringComparison.OrdinalIgnoreCase) ? "Python" :
+            null;
+        var system =
+            ua.Contains("Windows", StringComparison.Ordinal) ? "Windows" :
+            ua.Contains("iPhone", StringComparison.Ordinal) || ua.Contains("iPad", StringComparison.Ordinal) ? "iOS" :
+            ua.Contains("Android", StringComparison.Ordinal) ? "Android" :
+            ua.Contains("Mac OS X", StringComparison.Ordinal) ? "macOS" :
+            ua.Contains("Linux", StringComparison.Ordinal) ? "Linux" :
+            null;
+        if (browser is not null && system is not null) return $"{browser} · {system}";
+        var label = browser ?? system;
+        if (label is not null) return label;
+        var trimmed = ua.Trim();
+        return trimmed.Length <= 60 ? trimmed : trimmed[..60] + "…";
+    }
+
+    internal static bool Matches(IPAddress address, IEnumerable<string> entries)
+    {
+        address = Normalize(address);
+        foreach (var entry in entries)
+        {
+            if (string.IsNullOrWhiteSpace(entry)) continue;
+            var text = entry.Trim();
+            var slash = text.IndexOf('/');
+            if (slash < 0)
+            {
+                if (TryParseAddress(text, out var exact) && exact.Equals(address)) return true;
+                continue;
+            }
+
+            if (!TryParseAddress(text[..slash], out var network) ||
+                !int.TryParse(text[(slash + 1)..], out var prefix) ||
+                network.AddressFamily != address.AddressFamily) continue;
+            // Compared bit by bit, so "192.168.1.5/24" works as well as "192.168.1.0/24".
+            var networkBytes = network.GetAddressBytes();
+            var addressBytes = address.GetAddressBytes();
+            if (prefix < 0 || prefix > networkBytes.Length * 8) continue;
+            var full = prefix / 8;
+            var rest = prefix % 8;
+            if (!networkBytes.AsSpan(0, full).SequenceEqual(addressBytes.AsSpan(0, full))) continue;
+            if (rest == 0) return true;
+            var mask = (byte)(0xFF << (8 - rest));
+            if ((networkBytes[full] & mask) == (addressBytes[full] & mask)) return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryParseAddress(string text, out IPAddress address)
+    {
+        // X-Forwarded-For may carry a port ("203.0.113.5:4711", "[2001:db8::1]:4711").
+        if (IPEndPoint.TryParse(text.Trim(), out var endpoint))
+        {
+            address = Normalize(endpoint.Address);
+            return true;
+        }
+
+        address = IPAddress.None;
+        return false;
+    }
+
+    private static IPAddress Normalize(IPAddress address)
+    {
+        return address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+    }
+
+    private Dictionary<string, KnownDevice> LoadKnownDevices(string? path)
+    {
+        try
+        {
+            if (path is not null && File.Exists(path))
+                return JsonSerializer.Deserialize<Dictionary<string, KnownDevice>>(File.ReadAllText(path)) ??
+                       new Dictionary<string, KnownDevice>(StringComparer.Ordinal);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            _logs.Record(LogSource, "warning", "读取已登录设备记录失败，所有设备将视为新设备: " + ex.Message);
+        }
+
+        return new Dictionary<string, KnownDevice>(StringComparer.Ordinal);
+    }
+
+    private void SaveKnownDevices(DateTimeOffset now)
+    {
+        foreach (var stale in _knownDevices.Where(pair => now - pair.Value.LastSeen > KnownDeviceRetention)
+                     .Select(pair => pair.Key).ToArray())
+            _knownDevices.Remove(stale);
+        foreach (var oldest in _knownDevices.OrderBy(pair => pair.Value.LastSeen)
+                     .Take(Math.Max(0, _knownDevices.Count - MaxKnownDevices)).Select(pair => pair.Key).ToArray())
+            _knownDevices.Remove(oldest);
+        if (_knownDevicesPath is null) return;
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_knownDevicesPath)!);
+            var temporary = _knownDevicesPath + ".tmp";
+            File.WriteAllText(temporary, JsonSerializer.Serialize(_knownDevices));
+            File.Move(temporary, _knownDevicesPath, true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logs.Record(LogSource, "warning", "保存已登录设备记录失败: " + ex.Message);
+        }
+    }
+
+    internal sealed record KnownDevice(string Address, string Device, DateTimeOffset FirstSeen, DateTimeOffset LastSeen);
+}
