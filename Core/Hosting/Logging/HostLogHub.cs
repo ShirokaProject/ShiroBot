@@ -399,6 +399,9 @@ internal sealed class HostLogHub : IDisposable
         public const string System = "system";
         public const string Adapter = "adapter";
         public const string Plugin = "plugin";
+
+        /// <summary>API sign-ins, wrong keys and bans; the Dashboard lists it apart from the host's other logs.</summary>
+        public const string Login = "login";
     }
 
     internal sealed class LogSourceInfo

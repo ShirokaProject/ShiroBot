@@ -44,7 +44,7 @@ internal sealed class ApiAccessGuard
         _knownDevicesPath = knownDevicesPath;
         _notifyNewDevice = notifyNewDevice;
         _knownDevices = LoadKnownDevices(knownDevicesPath);
-        logs.RegisterSource(LogSource, "API 密钥登录、错误和封禁记录", "登录");
+        logs.RegisterSource(LogSource, "登录成功、密钥错误和封禁记录", "API 登录", HostLogHub.LogSourceKind.Login);
     }
 
     /// <summary>The address the request came from; behind a trusted proxy, the client it forwarded for.</summary>
