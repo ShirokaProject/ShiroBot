@@ -159,13 +159,7 @@ public class DllLoader<T>
         {
             foreach (var source in Directory.EnumerateFiles(sourceRoot, "*", SearchOption.AllDirectories))
             {
-                var extension = Path.GetExtension(source);
-                if (!extension.Equals(".dll", StringComparison.OrdinalIgnoreCase) &&
-                    !extension.Equals(".pdb", StringComparison.OrdinalIgnoreCase) &&
-                    !extension.Equals(".so", StringComparison.OrdinalIgnoreCase) &&
-                    !extension.Equals(".dylib", StringComparison.OrdinalIgnoreCase) &&
-                    !source.EndsWith(".deps.json", StringComparison.OrdinalIgnoreCase) &&
-                    !source.EndsWith(".runtimeconfig.json", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!ReloadShadow.IsLoadFile(source)) continue;
                 var target = Path.Combine(_shadowRoot, Path.GetRelativePath(sourceRoot, source));
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
                 File.Copy(source, target);
@@ -256,5 +250,20 @@ internal sealed class PluginAssemblyLoadContext : AssemblyLoadContext
             return LoadUnmanagedDllFromPath(downloadedPath);
 
         return IntPtr.Zero;
+    }
+}
+
+internal static class ReloadShadow
+{
+    /// <summary>重载快照只复制加载需要的文件；组件放在自己目录里的数据（会话、缓存、日志）可能被正在运行的实例锁住，也可能很大。</summary>
+    internal static bool IsLoadFile(string path)
+    {
+        var extension = Path.GetExtension(path);
+        return extension.Equals(".dll", StringComparison.OrdinalIgnoreCase) ||
+               extension.Equals(".pdb", StringComparison.OrdinalIgnoreCase) ||
+               extension.Equals(".so", StringComparison.OrdinalIgnoreCase) ||
+               extension.Equals(".dylib", StringComparison.OrdinalIgnoreCase) ||
+               path.EndsWith(".deps.json", StringComparison.OrdinalIgnoreCase) ||
+               path.EndsWith(".runtimeconfig.json", StringComparison.OrdinalIgnoreCase);
     }
 }

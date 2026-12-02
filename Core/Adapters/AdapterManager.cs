@@ -959,6 +959,7 @@ internal sealed partial class AdapterManager(
         var shadowRoot = Path.Combine(Path.GetTempPath(), "ShiroBot", "adapter-reload", Guid.NewGuid().ToString("N"));
         foreach (var source in Directory.EnumerateFiles(sourceRoot, "*", SearchOption.AllDirectories))
         {
+            if (!ReloadShadow.IsLoadFile(source)) continue;
             var target = Path.Combine(shadowRoot, Path.GetRelativePath(sourceRoot, source));
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
             File.Copy(source, target);

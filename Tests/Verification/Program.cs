@@ -297,6 +297,7 @@ await PluginWebSafetyVerification.RunAsync();
 await ContactDirectoryVerification.RunAsync();
 await ApiAccessGuardVerification.RunAsync();
 ContextForwardingVerification.Run();
+ReloadShadowVerification.Run();
 if (args is not ["--without-adapter-reload-isolation"])
     await AdapterReloadIsolationVerification.RunAsync();
 
