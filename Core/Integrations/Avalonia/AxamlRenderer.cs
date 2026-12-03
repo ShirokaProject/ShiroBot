@@ -141,17 +141,12 @@ internal sealed class AxamlRenderer : IAvaloniaRenderContext
                     ClipToBounds = false
                 };
                 host.Children.Add(content);
-                var renderRoot = new Viewbox
-                {
-                    Stretch = Stretch.Fill,
-                    Child = host
-                };
 
                 var window = new Window
                 {
                     Width = 1,
                     Height = 1,
-                    Content = renderRoot
+                    Content = host
                 };
 
                 try
@@ -191,21 +186,16 @@ internal sealed class AxamlRenderer : IAvaloniaRenderContext
                     // RenderTargetBitmap renders the visual directly below. A headless
                     // window frame here would allocate an additional, unused bitmap.
 
+                    // 直接按目标 DPI 渲染，而不是 96 DPI 排版后用 Viewbox 放大：
+                    // ImageBrush 等画刷会按排版尺寸先栅格化，Viewbox 放大后头像、图标会糊成马赛克。
                     var renderScale = dpi / 96d;
                     var pixelWidth = (int)Math.Ceiling(finalWidth * renderScale);
                     var pixelHeight = (int)Math.Ceiling(finalHeight * renderScale);
-                    renderRoot.Width = pixelWidth;
-                    renderRoot.Height = pixelHeight;
-                    window.Width = pixelWidth;
-                    window.Height = pixelHeight;
-                    renderRoot.Measure(new Size(pixelWidth, pixelHeight));
-                    renderRoot.Arrange(new Rect(0, 0, pixelWidth, pixelHeight));
-                    window.UpdateLayout();
 
                     using var frame = new RenderTargetBitmap(
                         new PixelSize(pixelWidth, pixelHeight),
-                        new Vector(96, 96));
-                    frame.Render(renderRoot);
+                        new Vector(dpi, dpi));
+                    frame.Render(host);
 
                     return save(frame);
                 }
@@ -213,7 +203,6 @@ internal sealed class AxamlRenderer : IAvaloniaRenderContext
                 {
                     content.DataContext = null;
                     host.Children.Clear();
-                    renderRoot.Child = null;
                     window.Content = null;
                     window.Close();
                     AvaloniaHostBootstrapper.MarkRendering();
