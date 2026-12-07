@@ -5,8 +5,8 @@ root=Path(__file__).resolve().parent.parent; out=root/'docs/plugin/qq'
 out.mkdir(exist_ok=True)
 # 文档中人工整理过的说明（按 接口.成员#重载序号）；优先于源码注释和下面的通用表。新增成员没有条目时回退。
 texts=json.loads((root/'scripts/qq_reference_text.json').read_text())
-services=[('IQFriendApi','friend','好友'),('IQGroupApi','group','群管理'),('IQGroupApprovalStrategyApi','approval','入群自动审批策略'),('IQFileApi','file','文件'),('IQSystemApi','system','账号与资料'),('IQMessageApi','message','原生消息'),('IQOfficialMessageApi','official-message','官方消息'),('IQOfficialMediaApi','official-media','官方媒体'),('IQOfficialDirectMessageApi','official-direct','官方私聊'),('IQOfficialMessageStream','official-stream','官方流式会话')]
-sources='\n'.join((root/'Models/QQ'/f).read_text() for f in ['IQExtensions.cs','IQGroupApprovalStrategyApi.cs'])
+services=[('IQFriendApi','friend','好友'),('IQGroupApi','group','群管理'),('IQGroupApprovalStrategyApi','approval','入群自动审批策略'),('IQFileApi','file','文件'),('IQSystemApi','system','账号与资料'),('IQMessageApi','message','原生消息'),('IQRawMessageApi','raw-message','原始消息调试'),('IQOfficialMessageApi','official-message','官方消息'),('IQOfficialMediaApi','official-media','官方媒体'),('IQOfficialDirectMessageApi','official-direct','官方私聊'),('IQOfficialMessageStream','official-stream','官方流式会话')]
+sources='\n'.join((root/'Models/QQ'/f).read_text() for f in ['IQExtensions.cs','IQGroupApprovalStrategyApi.cs','IQRawMessageApi.cs'])
 # XML <param> 说明，用于 meaning 中没有的参数。
 param_docs={m.group(1):re.sub(r'<[^>]+>','',' '.join(m.group(2).split())) for m in re.finditer(r'<param name="([^"]+)">(.*?)</param>',re.sub(r'\n\s*///',' ',sources),re.S)}
 def closing(s,i):
@@ -66,6 +66,7 @@ for interface,slug,label in services:
  if interface=='IQOfficialMessageStream':page+=['由 `IQOfficialDirectMessageApi.BeginStream` 返回；使用完调用 `DisposeAsync` 或 `await using`。','']
  else:page+=['```csharp',f'var api = Context.GetAdapterExtension<{interface}>();','if (api is null) return;','```','', '未实现的方法抛出 `NotSupportedException`；调用还受平台权限和参数约束。','']
  if interface=='IQGroupApi':page+=['先检查 `Capabilities`。官方与 Milky 的 ID 都为字符串，但各自只在来源实例内有意义。入群审批传原申请对象，分页持续使用 NextCursor，即使当前页 Requests 为空。','']
+ if interface=='IQRawMessageApi':page+=['需要 ShiroBot／SDK 1.0.7（QQ Model ABI `1.4.0.0`）。返回 `string?`，文本格式由适配器决定，供展示和日志使用。','Model 不定义 Proto 类型、schema 或解码器；插件不应依赖调试文本格式解析业务数据。','Lagrange 返回 NT Msg 字段转储及完整原文 Base64，解码失败时仍保留 Base64。','Lagrange 优先使用当前实例最近 4096 条缓存，再查群聊／私聊历史，不下载媒体。临时会话仅支持缓存，未缓存时抛出 `NotSupportedException`。','完整示例见[读取原始消息调试文本](../qq-model#读取原始消息调试文本)。','']
  for sig,desc in entries:
   if '(' not in sig:
    prop=sig.split()[-1]; text=texts.get(f'{interface}.{prop}#0',{}); page +=[f'## {prop}','',text.get('summary') or desc or '当前服务状态或实现能力。','','```csharp',sig+' { get; }','```',''];continue

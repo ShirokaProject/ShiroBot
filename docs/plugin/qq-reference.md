@@ -18,6 +18,7 @@
 | 文件 | `IQFileApi` | [文件](./qq/file) |
 | 账号与资料 | `IQSystemApi` | [账号与资料](./qq/system) |
 | 原生消息 | `IQMessageApi` | [原生消息](./qq/message) |
+| 原始消息调试 | `IQRawMessageApi` | [原始消息调试](./qq/raw-message) |
 
 ## QQ 官方机器人
 

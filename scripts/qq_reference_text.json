@@ -1,4 +1,15 @@
 {
+ "IQRawMessageApi.GetRawMessageAsync#0": {
+  "summary": "获取适配器生成的原始消息调试文本；没有可用数据时返回 null，不支持的场景抛出 NotSupportedException。",
+  "wrap": true,
+  "params": {
+   "scene": "好友、群或临时会话场景。",
+   "peerId": "消息来源会话 ID，与 scene 对应。",
+   "messageId": "当前会话内待查询的消息 ID。",
+   "cancellationToken": "取消令牌；默认不主动取消。"
+  },
+  "returns": "返回供展示和日志使用的调试字符串；没有可用数据时为 null。"
+ },
  "IQFriendApi.SendNudgeAsync#0": {
   "summary": "发送戳一戳。",
   "wrap": true,

@@ -124,7 +124,8 @@ export default defineConfig({
                     { text: '入群审批策略', link: '/plugin/qq/approval' },
                     { text: '文件接口', link: '/plugin/qq/file' },
                     { text: '账号与资料接口', link: '/plugin/qq/system' },
-                    { text: '原生消息接口', link: '/plugin/qq/message' }
+                    { text: '原生消息接口', link: '/plugin/qq/message' },
+                    { text: '原始消息调试', link: '/plugin/qq/raw-message' }
                   ]
                 },
                 {

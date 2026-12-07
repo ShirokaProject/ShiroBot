@@ -30,6 +30,7 @@
 | 文件 | `IQFileApi` | 私聊和群文件上传、下载链接；群文件与文件夹查询、移动、重命名、删除和永久转存 | 否，按协议能力实现 |
 | 账号与资料 | `IQSystemApi` | 用户、好友、置顶会话、登录账号和协议实现信息查询；头像、昵称、简介、置顶设置 | 否，按协议能力实现 |
 | 原生消息 | `IQMessageApi` | QQ 原生段收发、单条与历史查询、撤回、已读、资源链接和合并转发 | 否，按协议能力实现 |
+| 原始消息调试 | `IQRawMessageApi` | 获取供展示和日志使用的调试字符串；格式由适配器决定 | 否，按协议能力实现 |
 | QQ 官方消息 | `IQOfficialMessageApi` | Markdown 与按钮能力探测、发送和互动回应；另定义文本与 Ark 发送方法，具体支持情况需探测适配器能力 | 否，仅官方平台适配器按需实现 |
 | QQ 官方私聊 | `IQOfficialDirectMessageApi` | 输入状态与流式回复；参见[官方消息](/plugin/qq-official) | 否，适配器单独实现 |
 
@@ -58,6 +59,33 @@ if (messageApi is not null)
 ```
 
 `IQMessageApi` 使用字符串 ID 和 `MessageId`，Milky 的数值转换由适配器处理。QQ 官方开放平台使用 openid 的发送能力走单独的 `IQOfficialMessageApi`，参见[官方 Markdown 与按钮](/plugin/qq-official)。
+
+## 读取原始消息调试文本
+
+宿主／SDK 1.0.7（QQ Model ABI `1.4.0.0`）新增独立的 `IQRawMessageApi`，返回 `string?`。
+字符串由适配器生成，供人查看和记录日志；Model 不定义 Proto 类型、schema 或文本格式。
+插件无需引用 Lagrange 程序集：
+
+```csharp
+var rawApi = Context.GetAdapterExtension<IQRawMessageApi>();
+if (rawApi is not null)
+{
+    var targetId = message.GetQuote()?.MessageId ?? message.MessageId;
+    var scene = message.Channel.Type == ChannelType.Group ? QMessageScene.Group
+        : message.Channel.Type == ChannelType.Direct ? QMessageScene.Friend : QMessageScene.Temp;
+    var debugText = await rawApi.GetRawMessageAsync(scene, message.Channel.Id, targetId);
+    if (debugText is not null)
+        BotLog.Info(debugText);
+}
+```
+
+调试文本不是稳定的业务数据契约，插件应直接展示，不依赖其中的字段名、JSON 或 Base64 排版进行业务解析。
+没有可用数据时返回 null；不支持的场景抛出 `NotSupportedException`。
+
+Lagrange 优先使用当前实例最近 4096 条消息的缓存，未命中时查询群聊／私聊历史，且不下载媒体或展开转发。
+临时会话只支持已缓存的原文，未缓存时抛出 `NotSupportedException`。它返回的字符串包含 NT Msg
+字段转储和完整原文 Base64，Proto schema、解码器及格式化逻辑均由 Lagrange 维护；解码失败时仍保留 Base64。
+原始消息调试信息应使用同一来源实例、会话和消息 ID 查询。
 
 ## QQ 特有事件
 
