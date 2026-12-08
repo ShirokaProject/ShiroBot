@@ -13,8 +13,6 @@ using ShiroBot.SDK.Plugin;
 using ShiroBot.Update;
 using CH = ShiroBot.Terminal.ConsoleOutput;
 
-using ShiroBot.Hosting.Http;
-
 namespace ShiroBot.Hosting.Commands;
 
 internal sealed partial class HostCommandHandler(
