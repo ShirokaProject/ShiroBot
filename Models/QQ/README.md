@@ -21,7 +21,7 @@ platform permissions still apply. See [interface review](../../docs/plugin/qq-in
 
 ## Raw message debug text
 
-SDK/host 1.0.7 (QQ Model ABI 1.4.0.0) adds the optional `IQRawMessageApi`.
+SDK/host 1.0.6 (QQ Model ABI 1.4.0.0) adds the optional `IQRawMessageApi`.
 `GetRawMessageAsync(scene, peerId, messageId, cancellationToken)` returns `string?`:
 adapter-defined debug text for display or logging, or null when no data is available.
 Its format is not a stable business-data contract. The Model defines no Protobuf types or schemas;

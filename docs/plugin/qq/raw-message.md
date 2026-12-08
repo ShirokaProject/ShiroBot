@@ -9,7 +9,7 @@ if (api is null) return;
 
 未实现的方法抛出 `NotSupportedException`；调用还受平台权限和参数约束。
 
-需要 ShiroBot／SDK 1.0.7（QQ Model ABI `1.4.0.0`）。返回 `string?`，文本格式由适配器决定，供展示和日志使用。
+需要 ShiroBot／SDK 1.0.6（QQ Model ABI `1.4.0.0`）。返回 `string?`，文本格式由适配器决定，供展示和日志使用。
 Model 不定义 Proto 类型、schema 或解码器；插件不应依赖调试文本格式解析业务数据。
 Lagrange 返回 NT Msg 字段转储及完整原文 Base64，解码失败时仍保留 Base64。
 Lagrange 优先使用当前实例最近 4096 条缓存，再查群聊／私聊历史，不下载媒体。临时会话仅支持缓存，未缓存时抛出 `NotSupportedException`。

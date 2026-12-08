@@ -43,6 +43,7 @@ Package versions follow the host version. Each shared assembly keeps its own ABI
 
 | ShiroBot.SDK (NuGet) | SDK ABI | QQ Model ABI | Discord Model ABI | Telegram Model ABI |
 | --- | --- | --- | --- | --- |
+| 1.0.6 | 1.5.0.0 | 1.4.0.0 | 1.1.0.0 | 1.1.0.0 |
 | 1.0.5 | 1.5.0.0 | 1.2.0.0 | 1.1.0.0 | 1.1.0.0 |
 | 1.0.4 | 1.5.0.0 | 1.1.0.0 | 1.1.0.0 | 1.1.0.0 |
 | 1.0.3 | 1.4.0.0 | 1.0.0.0 | 1.0.0.0 | 1.0.0.0 |

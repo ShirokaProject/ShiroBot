@@ -62,7 +62,7 @@ if (messageApi is not null)
 
 ## 读取原始消息调试文本
 
-宿主／SDK 1.0.7（QQ Model ABI `1.4.0.0`）新增独立的 `IQRawMessageApi`，返回 `string?`。
+宿主／SDK 1.0.6（QQ Model ABI `1.4.0.0`）新增独立的 `IQRawMessageApi`，返回 `string?`。
 字符串由适配器生成，供人查看和记录日志；Model 不定义 Proto 类型、schema 或文本格式。
 插件无需引用 Lagrange 程序集：
 
