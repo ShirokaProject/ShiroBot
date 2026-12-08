@@ -338,6 +338,8 @@ jobs:
           output_dir="$RUNNER_TEMP/shirobot-repro-publish"
           git clone --quiet --shared "$GITHUB_WORKSPACE" "$source_dir"
           git -C "$source_dir" remote set-url origin "$(git remote get-url origin)"
+          # Match the dependency versions resolved for the first build, including uncommitted updates.
+          cp Directory.Packages.props "$source_dir/Directory.Packages.props"
           dotnet publish "$source_dir/Core/ShiroBot.csproj" -c Release -r linux-x64 \
             --self-contained true -o "$output_dir" \
             /p:RequireDashboard=true \
