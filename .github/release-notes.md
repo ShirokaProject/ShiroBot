@@ -1,5 +1,6 @@
 ### 主要更新
 
+- 宿主、SDK、模板及内嵌 Dashboard 同步为 1.0.6。
 - QQ Model 新增可选 `IQPacketApi.SendPacketAsync`，由适配器使用已登录会话发送已编码的请求体，返回原始响应及传输层状态。
 - QQ Model 新增可选 `IQRawMessageApi.GetRawMessageAsync`，返回适配器生成的原始消息调试文本；Model 不定义 Proto 类型、schema 或解码器。配套 Lagrange 提供字段转储与完整原文 Base64，RawMsg 0.2.0 可展示当前或引用消息的调试文本。
 - API 登录成功、密钥错误和封禁记录独立归入「登录」日志。支持错误密钥 IP 封禁，可配置阈值、时长、忽略地址与可信代理；新设备登录可通知 Owner。
