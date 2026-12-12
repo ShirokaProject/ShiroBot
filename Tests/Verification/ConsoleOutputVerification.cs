@@ -25,6 +25,39 @@ internal static partial class ConsoleOutputVerification
         var rows = (ICollection)typeof(ConsoleOutput)
             .GetField("ScreenRows", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
         if (rows.Count != 0) throw new Exception("Redirected logs retained terminal screen rows.");
+        VerifyCompletionProviderLockOrdering();
+    }
+
+    private static void VerifyCompletionProviderLockOrdering()
+    {
+        var outputLock = (Lock)typeof(ConsoleOutput)
+            .GetField("OutputLock", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+        var originalOut = Console.Out;
+        try
+        {
+            Console.SetOut(TextWriter.Null);
+            var invoked = false;
+            var result = ConsoleOutput.ReadPrompt("> ", () =>
+            {
+                invoked = true;
+                if (outputLock.IsHeldByCurrentThread)
+                    throw new Exception("Completion provider was invoked while ConsoleOutput.OutputLock was held.");
+
+                // Simulate another thread holding a subsystem lock (e.g. PluginLifecycleLock) and logging via ConsoleOutput.
+                var logTask = Task.Run(() => ConsoleOutput.Warning("concurrent log during completion refresh"));
+                if (!logTask.Wait(TimeSpan.FromSeconds(5)))
+                    throw new Exception("Deadlock detected: ConsoleOutput.Warning blocked while completion provider ran.");
+
+                return [new ConsoleOutput.ConsoleCommandOption("plugin list", "显示已加载插件")];
+            });
+
+            if (!invoked || result != "done")
+                throw new Exception($"Unexpected ReadPrompt verification result: invoked={invoked}, result={result}");
+        }
+        finally
+        {
+            Console.SetOut(originalOut);
+        }
     }
 
     public static async Task RunAsync()
@@ -45,6 +78,7 @@ internal static partial class ConsoleOutputVerification
         // A bogus terminal width must have no effect on output consumed by container log drivers.
         start.Environment["COLUMNS"] = "20";
         using var process = Process.Start(start)!;
+        await process.StandardInput.WriteLineAsync("done");
         process.StandardInput.Close();
         var outputTask = process.StandardOutput.ReadToEndAsync();
         var errorTask = process.StandardError.ReadToEndAsync();
@@ -58,7 +92,7 @@ internal static partial class ConsoleOutputVerification
         if (normalized != expected || error.Length != 0)
             throw new Exception($"Redirected output was wrapped, padded, escaped or changed: {output}");
         Console.WriteLine(
-            "PASS redirected console: complete UTF-8 lines, original multiline text, no padding/ANSI/screen history, disabled output respected.");
+            "PASS redirected console: complete UTF-8 lines, original multiline text, no padding/ANSI/screen history, disabled output respected, and completion provider runs outside OutputLock.");
     }
 
     [GeneratedRegex(@"\[\d{2}:\d{2}:\d{2}\] ", RegexOptions.None)]

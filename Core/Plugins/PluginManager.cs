@@ -624,16 +624,21 @@ internal sealed class PluginManager(
         HostEventDispatcher hostEventDispatcher,
         string pluginName)
     {
+        bool shuttingDown;
         lock (PluginLifecycleLock)
         {
-            if (_isShuttingDown)
-            {
-                CH.Warning($"程序正在退出，忽略热卸载请求: {pluginName}");
-                return Task.FromResult(PluginUnloadOutcome.ShuttingDown);
-            }
+            shuttingDown = _isShuttingDown;
+        }
+
+        if (shuttingDown)
+        {
+            CH.Warning($"程序正在退出，忽略热卸载请求: {pluginName}");
+            return Task.FromResult(PluginUnloadOutcome.ShuttingDown);
         }
 
         LoadedPluginHandle? pluginHandle;
+        string? blockedPluginName = null;
+        string[]? blockingDependents = null;
         lock (PluginLifecycleLock)
         {
             pluginHandle = _loadedPlugins.FirstOrDefault(plugin =>
@@ -647,16 +652,25 @@ internal sealed class PluginManager(
                     .ToArray();
                 if (dependents.Length > 0)
                 {
-                    CH.Warning(
-                        $"无法卸载插件 {pluginHandle.Name}，以下已加载插件依赖它: " +
-                        string.Join(", ", dependents));
-                    return Task.FromResult(PluginUnloadOutcome.BlockedByDependents);
+                    blockedPluginName = pluginHandle.Name;
+                    blockingDependents = dependents;
+                    pluginHandle = null;
                 }
-
-                _loadedPlugins.Remove(pluginHandle);
-                hostEventDispatcher.UnregisterPlugin(pluginHandle);
-                runtimeState.SetPluginsCount(_loadedPlugins.Count);
+                else
+                {
+                    _loadedPlugins.Remove(pluginHandle);
+                    hostEventDispatcher.UnregisterPlugin(pluginHandle);
+                    runtimeState.SetPluginsCount(_loadedPlugins.Count);
+                }
             }
+        }
+
+        if (blockingDependents is not null)
+        {
+            CH.Warning(
+                $"无法卸载插件 {blockedPluginName}，以下已加载插件依赖它: " +
+                string.Join(", ", blockingDependents));
+            return Task.FromResult(PluginUnloadOutcome.BlockedByDependents);
         }
 
         if (pluginHandle is null)
@@ -768,13 +782,16 @@ internal sealed class PluginManager(
         PluginRouteConfig routePolicy,
         string pluginNameOrPath)
     {
+        bool shuttingDown;
         lock (PluginLifecycleLock)
         {
-            if (_isShuttingDown)
-            {
-                CH.Warning($"程序正在退出，忽略热加载请求: {pluginNameOrPath}");
-                return Task.CompletedTask;
-            }
+            shuttingDown = _isShuttingDown;
+        }
+
+        if (shuttingDown)
+        {
+            CH.Warning($"程序正在退出，忽略热加载请求: {pluginNameOrPath}");
+            return Task.CompletedTask;
         }
 
         var candidateAssemblies = ResolvePluginLoadCandidates(PluginRootPath, pluginNameOrPath);
@@ -889,15 +906,17 @@ internal sealed class PluginManager(
 
             var pluginInfo = preparedPluginInfo ?? ProbePluginInfo(actualDllPath);
 
+            bool alreadyLoadedOrLoading;
             lock (PluginLifecycleLock)
             {
-                if (IsPluginLoaded(pluginInfo.Id) || !_loadingPluginIds.Add(pluginInfo.Id))
-                {
-                    CH.Warning($"插件已加载或正在加载，已跳过：{pluginInfo.Id} ({actualDllPath})");
-                    return;
-                }
+                alreadyLoadedOrLoading = IsPluginLoaded(pluginInfo.Id) || !_loadingPluginIds.Add(pluginInfo.Id);
+                if (!alreadyLoadedOrLoading) loadingPluginId = pluginInfo.Id;
+            }
 
-                loadingPluginId = pluginInfo.Id;
+            if (alreadyLoadedOrLoading)
+            {
+                CH.Warning($"插件已加载或正在加载，已跳过：{pluginInfo.Id} ({actualDllPath})");
+                return;
             }
 
             var isRootLevelPluginAssembly = string.Equals(
@@ -1155,12 +1174,15 @@ internal sealed class PluginManager(
                     continue;
                 }
 
+                bool dependencyLoaded;
                 lock (PluginLifecycleLock)
                 {
-                    if (IsPluginLoaded(dependencyId)) continue;
-                    CH.Error($"插件 {plugin.Info.Id} 缺少依赖插件 {dependencyId}，已跳过加载。");
-                    valid = false;
+                    dependencyLoaded = IsPluginLoaded(dependencyId);
                 }
+
+                if (dependencyLoaded) continue;
+                CH.Error($"插件 {plugin.Info.Id} 缺少依赖插件 {dependencyId}，已跳过加载。");
+                valid = false;
             }
 
             chain.RemoveAt(chain.Count - 1);

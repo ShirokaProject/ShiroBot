@@ -31,7 +31,6 @@ public static class ConsoleOutput
     private static readonly List<string> History = [];
 
     private static IReadOnlyList<ConsoleCommandOption>? _completionOptions;
-    private static Func<IReadOnlyList<ConsoleCommandOption>>? _completionProvider;
     private static bool _isReadingInput;
     private static string? _activePrompt;
     private static int _cursorIndex;
@@ -407,16 +406,13 @@ public static class ConsoleOutput
         var line = (slash ? "/" : string.Empty) + string.Join(' ', [.. done, item.Word]);
         InputBuffer.Clear().Append(addSpace && item.Continues ? line + " " : line);
         _cursorIndex = InputBuffer.Length;
-        OnInputChangedUnsafe();
+        MarkInputChangedUnsafe();
     }
 
-    private static void OnInputChangedUnsafe()
+    private static void MarkInputChangedUnsafe()
     {
-        // The candidates (plugins, adapters, pending updates) are gathered per edit, not per log line.
-        if (_completionProvider is not null) _completionOptions = _completionProvider();
         _menuIndex = 0;
         _menuClosed = false;
-        RedrawInputUnsafe();
     }
 
     private static void DismissNoticeUnsafe()
@@ -446,10 +442,11 @@ public static class ConsoleOutput
 
     public static string ReadPrompt(string prompt, Func<IReadOnlyList<ConsoleCommandOption>>? completions)
     {
+        // Invoke completion providers outside OutputLock to avoid ABBA deadlocks with subsystem locks that log.
+        var initialCompletions = completions?.Invoke();
         lock (OutputLock)
         {
-            _completionProvider = completions;
-            _completionOptions = completions?.Invoke();
+            _completionOptions = initialCompletions;
             _activePrompt = prompt;
             _isReadingInput = true;
             InputBuffer.Clear();
@@ -476,19 +473,21 @@ public static class ConsoleOutput
             }
             catch
             {
+                IReadOnlyList<ConsoleCommandOption>? fallbackCompletions;
                 lock (OutputLock)
                 {
                     _isReadingInput = false;
                     _activePrompt = null;
-                    _completionProvider = null;
+                    fallbackCompletions = _completionOptions;
                     InputBuffer.Clear();
                     _cursorIndex = 0;
                     _inlineCompletionSuffix = string.Empty;
                 }
 
-                return ReadPromptFallback(prompt, _completionOptions);
+                return ReadPromptFallback(prompt, fallbackCompletions);
             }
 
+            var inputChanged = false;
             lock (OutputLock)
             {
                 // Non-command keys are handled as printable input by the default branch.
@@ -523,6 +522,7 @@ public static class ConsoleOutput
                                                !string.Equals(_menu[_menuIndex].Word, SplitInputUnsafe().Partial,
                                                    StringComparison.OrdinalIgnoreCase):
                         AcceptMenuSelectionUnsafe(false);
+                        inputChanged = true;
                         break;
                     case ConsoleKey.Enter:
                     {
@@ -536,7 +536,6 @@ public static class ConsoleOutput
                         SetCursorPositionSafe(0, _inputTop);
                         _isReadingInput = false;
                         _activePrompt = null;
-                        _completionProvider = null;
 
                         if (!string.IsNullOrWhiteSpace(result) &&
                             (History.Count == 0 || !string.Equals(History[^1], result, StringComparison.Ordinal)))
@@ -552,7 +551,8 @@ public static class ConsoleOutput
                         {
                             InputBuffer.Remove(_cursorIndex - 1, 1);
                             _cursorIndex--;
-                            OnInputChangedUnsafe();
+                            MarkInputChangedUnsafe();
+                            inputChanged = true;
                         }
 
                         break;
@@ -560,7 +560,8 @@ public static class ConsoleOutput
                         if (_cursorIndex < InputBuffer.Length)
                         {
                             InputBuffer.Remove(_cursorIndex, 1);
-                            OnInputChangedUnsafe();
+                            MarkInputChangedUnsafe();
+                            inputChanged = true;
                         }
 
                         break;
@@ -605,6 +606,7 @@ public static class ConsoleOutput
                         break;
                     case ConsoleKey.Tab when _menu.Count > 0:
                         AcceptMenuSelectionUnsafe();
+                        inputChanged = true;
                         break;
                     case ConsoleKey.Tab:
                         ApplyCompletion();
@@ -614,10 +616,27 @@ public static class ConsoleOutput
                         {
                             InputBuffer.Insert(_cursorIndex, key.KeyChar);
                             _cursorIndex++;
-                            OnInputChangedUnsafe();
+                            MarkInputChangedUnsafe();
+                            inputChanged = true;
                         }
 
                         break;
+                }
+
+                if (inputChanged && completions is null) RedrawInputUnsafe();
+            }
+
+            if (inputChanged && completions is not null)
+            {
+                // The candidates (plugins, adapters, pending updates) are gathered per edit, outside OutputLock.
+                var refreshed = completions();
+                lock (OutputLock)
+                {
+                    if (_isReadingInput)
+                    {
+                        _completionOptions = refreshed;
+                        RedrawInputUnsafe();
+                    }
                 }
             }
         }
