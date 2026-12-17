@@ -10,7 +10,7 @@ internal enum PluginChangeKind { Load, Reload, Unload }
 internal readonly record struct PluginChange(PluginChangeKind Kind, string Path, string Id);
 
 /// <summary>Coalesce filesystem notifications and reconcile the installed files with the running plugins.</summary>
-internal sealed class PluginHotReloadCoordinator(PluginManager plugins)
+internal sealed class PluginHotReloadCoordinator(PluginManager plugins, PluginDiscovery discovery)
 {
     private readonly Lock _gate = new();
     private readonly FileChangeQueue _queue = new();
@@ -72,7 +72,7 @@ internal sealed class PluginHotReloadCoordinator(PluginManager plugins)
         if (change.Kind == DirectoryChangeKind.Rescan)
         {
             CH.Warning($"插件目录监听异常，重新检查插件: {root} - {change.Error?.Message}");
-            plugins.RemoveProbeCache(root);
+            discovery.Invalidate(root);
             if (_apply is not null) _queue.Schedule(root, RescanAsync);
             return;
         }
@@ -86,7 +86,7 @@ internal sealed class PluginHotReloadCoordinator(PluginManager plugins)
             if (StagedComponentUpdates.IsStagingPath(root, path)) return;
             if (path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
             {
-                plugins.RemoveProbeCache(path);
+                discovery.Invalidate(path);
                 if (_apply is not null && !IsSuppressed(path)) _queue.Schedule(path, ReconcileAsync);
                 return;
             }
@@ -97,7 +97,7 @@ internal sealed class PluginHotReloadCoordinator(PluginManager plugins)
                 Path.GetFileName(path).Equals(StagedComponentUpdates.DirectoryName, StringComparison.OrdinalIgnoreCase))
                 return;
 
-            plugins.RemoveProbeCache(path);
+            discovery.Invalidate(path);
             if (_apply is not null && !IsSuppressed(path)) _queue.Schedule(path, RescanAsync);
         }
     }
@@ -111,7 +111,7 @@ internal sealed class PluginHotReloadCoordinator(PluginManager plugins)
         {
             var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(plugins.PluginRootPath));
             paths.UnionWith(directory.Equals(root, StringComparison.OrdinalIgnoreCase)
-                ? PluginManager.EnumeratePluginEntryAssemblies(root, probeMetadata: false)
+                ? PluginDiscovery.EnumerateEntries(root, probeMetadata: false)
                 : Directory.EnumerateFiles(directory, "*.dll"));
         }
 

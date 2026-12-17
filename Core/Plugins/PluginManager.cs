@@ -15,20 +15,6 @@ using CH = ShiroBot.Terminal.ConsoleOutput;
 
 namespace ShiroBot.Plugins;
 
-internal sealed record PluginProbeInfo(
-    string TypeFullName,
-    string Id,
-    string Name,
-    string Version,
-    string? Description,
-    string? Author,
-    PluginCategory Category,
-    string? GithubRepo,
-    bool IsPluginSingleFile,
-    IReadOnlyList<string> SharedAssemblies,
-    IReadOnlyList<string> Dependencies,
-    int Priority = BotPluginAttribute.DefaultPriority);
-
 /// <summary>How an unload request ended.</summary>
 internal enum PluginUnloadOutcome
 {
@@ -46,8 +32,6 @@ internal enum PluginUnloadOutcome
     ShuttingDown
 }
 
-internal sealed record PluginProbeCacheEntry(long Length, DateTime LastWriteTimeUtc, PluginProbeInfo? Info);
-
 internal sealed class PluginManager(
     BotContext botContext,
     SharedAssemblyResolver sharedAssemblies,
@@ -61,8 +45,7 @@ internal sealed class PluginManager(
     // Unloads whose collectible assembly stayed referenced, per plugin ID; only a host restart releases them.
     private readonly ConcurrentDictionary<string, int> _retainedAssemblies = new(StringComparer.OrdinalIgnoreCase);
 
-    private readonly ConcurrentDictionary<string, PluginProbeCacheEntry> _probeCache =
-        new(StringComparer.OrdinalIgnoreCase);
+    private readonly PluginDiscovery _discovery = new();
 
     private readonly PluginServiceRegistry _serviceRegistry = new();
 
@@ -73,7 +56,7 @@ internal sealed class PluginManager(
     {
         get
         {
-            lock (PluginLifecycleLock) return _hotReload ??= new PluginHotReloadCoordinator(this);
+            lock (PluginLifecycleLock) return _hotReload ??= new PluginHotReloadCoordinator(this, _discovery);
         }
     }
 
@@ -110,43 +93,7 @@ internal sealed class PluginManager(
     }
 
     public static IEnumerable<string> EnumeratePluginEntryAssemblies(string pluginRoot, bool probeMetadata = true)
-    {
-        var sharedAssemblies = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            "ShiroBot.SDK.dll"
-        };
-        var yieldedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        // A plugin recorded for deletion stays uninstalled even while its files cannot be removed yet.
-        var pendingDeletion = StagedComponentUpdates.GetStagedDeletionTargets(pluginRoot);
-
-        var rootLevelDlls = Directory.EnumerateFiles(pluginRoot, "*.dll", SearchOption.TopDirectoryOnly)
-            .Where(dll => !sharedAssemblies.Contains(Path.GetFileName(dll)) &&
-                          !StagedComponentUpdates.IsPendingDeletion(pendingDeletion, dll))
-            .OrderBy(dll => dll, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        foreach (var normalizedPath in rootLevelDlls.Select(Path.GetFullPath).Where(yieldedPaths.Add))
-            yield return normalizedPath;
-
-        var pluginDirectories = Directory.EnumerateDirectories(pluginRoot)
-            .Where(directory => !Path.GetFileName(directory).Equals(StagedComponentUpdates.DirectoryName,
-                                    StringComparison.OrdinalIgnoreCase) &&
-                                !StagedComponentUpdates.IsPendingDeletion(pendingDeletion, directory))
-            .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        // Preserve the concrete enumerator and ordered parsing/early-exit behavior.
-        // ReSharper disable once ForeachCanBeConvertedToQueryUsingAnotherGetEnumerator, ForeachCanBePartlyConvertedToQueryUsingAnotherGetEnumerator
-        foreach (var directory in pluginDirectories)
-        foreach (var dll in Directory.EnumerateFiles(directory, "*.dll", SearchOption.TopDirectoryOnly)
-                     .Where(path => !sharedAssemblies.Contains(Path.GetFileName(path)))
-                     .OrderBy(path => path, StringComparer.OrdinalIgnoreCase))
-        {
-            var normalizedPath = Path.GetFullPath(dll);
-            if ((!probeMetadata || PluginMetadataReader.TryRead(normalizedPath) is not null) && yieldedPaths.Add(normalizedPath))
-                yield return normalizedPath;
-        }
-    }
+        => PluginDiscovery.EnumerateEntries(pluginRoot, probeMetadata);
 
     public List<string> GetLoadedPluginNames()
     {
@@ -188,62 +135,12 @@ internal sealed class PluginManager(
 
         var pluginRoot = Path.GetFullPath(PluginRootPath).TrimEnd(Path.DirectorySeparatorChar);
         HotReload.Watch(pluginRoot);
-        var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var seenPluginIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var assemblyPath in EnumeratePluginEntryAssemblies(pluginRoot, probeMetadata: false))
-        {
-            var pluginInfo = TryProbePluginInfoFile(assemblyPath);
-            if (pluginInfo is null) continue;
-            if (!seenPluginIds.Add(pluginInfo.Id)) continue;
-
-            var parent = Path.GetDirectoryName(assemblyPath);
-            if (string.IsNullOrWhiteSpace(parent)) continue;
-
-            var normalizedParent = Path.GetFullPath(parent).TrimEnd(Path.DirectorySeparatorChar);
-            var candidate = string.Equals(normalizedParent, pluginRoot, StringComparison.OrdinalIgnoreCase)
-                ? Path.GetFileNameWithoutExtension(assemblyPath)
-                : new DirectoryInfo(normalizedParent).Name;
-            var relativeCandidate = Path.GetRelativePath(pluginRoot, assemblyPath)
-                .Replace(Path.DirectorySeparatorChar, '/');
-
-            if (!string.IsNullOrWhiteSpace(relativeCandidate) &&
-                !relativeCandidate.StartsWith("..", StringComparison.Ordinal)) candidates.Add(relativeCandidate);
-
-            if (!string.IsNullOrWhiteSpace(candidate)) candidates.Add(candidate);
-
-            if (!includePluginNames)
-            {
-                continue;
-            }
-
-            if (!string.IsNullOrWhiteSpace(pluginInfo.Id))
-                candidates.Add(pluginInfo.Id);
-        }
-
-        return
-        [
-            .. candidates
-                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
-        ];
+        return _discovery.GetCandidates(pluginRoot, includePluginNames);
     }
 
     public void SuppressWatcherPath(string path, int seconds = 10) => HotReload.Suppress(path, seconds);
 
-    internal void RemoveProbeCache(string path)
-    {
-        var fullPath = Path.GetFullPath(path);
-        if (fullPath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
-        {
-            _probeCache.TryRemove(fullPath, out _);
-            return;
-        }
-
-        var prefix = Path.TrimEndingDirectorySeparator(fullPath) + Path.DirectorySeparatorChar;
-        foreach (var key in _probeCache.Keys)
-            if (key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                _probeCache.TryRemove(key, out _);
-    }
+    internal void RemoveProbeCache(string path) => _discovery.Invalidate(path);
 
     public List<LoadedPluginHandle> GetLoadedPluginSnapshot()
     {
@@ -842,156 +739,11 @@ internal sealed class PluginManager(
     }
 
     public IReadOnlyList<string> ResolvePluginLoadCandidates(string pluginRoot, string pluginNameOrPath)
-    {
-        var candidates = ResolvePluginLoadCandidatesCore(pluginRoot, pluginNameOrPath);
-        if (candidates.Count == 0) return candidates;
-        // Every way of naming a plugin ends here, so a plugin recorded for deletion cannot be found or loaded.
-        var pendingDeletion = StagedComponentUpdates.GetStagedDeletionTargets(pluginRoot);
-        return pendingDeletion.Count == 0
-            ? candidates
-            : [.. candidates.Where(path => !StagedComponentUpdates.IsPendingDeletion(pendingDeletion, path))];
-    }
-
-    private IReadOnlyList<string> ResolvePluginLoadCandidatesCore(string pluginRoot, string pluginNameOrPath)
-    {
-        var normalizedInput = pluginNameOrPath.Trim();
-
-        var isDllPath = string.Equals(Path.GetExtension(normalizedInput), ".dll", StringComparison.OrdinalIgnoreCase);
-        if (isDllPath || normalizedInput.Contains(Path.DirectorySeparatorChar) ||
-            normalizedInput.Contains(Path.AltDirectorySeparatorChar))
-        {
-            var fullPath = Path.IsPathRooted(normalizedInput)
-                ? Path.GetFullPath(normalizedInput)
-                : Path.GetFullPath(Path.Combine(HostPaths.Root, normalizedInput));
-
-            if (File.Exists(fullPath)) return [fullPath];
-
-            if (Directory.Exists(fullPath)) return ResolvePluginDirectoryCandidates(fullPath, normalizedInput);
-
-            if (Path.IsPathRooted(normalizedInput))
-            {
-                return [];
-            }
-
-            {
-                var pluginRelativePath = Path.GetFullPath(Path.Combine(pluginRoot, normalizedInput));
-                if (File.Exists(pluginRelativePath)) return [pluginRelativePath];
-                if (Directory.Exists(pluginRelativePath))
-                    return ResolvePluginDirectoryCandidates(pluginRelativePath, normalizedInput);
-            }
-
-            return [];
-        }
-
-        foreach (var alias in GetPluginNameAliases(normalizedInput))
-        {
-            var directDll = Path.Combine(pluginRoot, $"{alias}.dll");
-            if (File.Exists(directDll)) return [Path.GetFullPath(directDll)];
-
-            var pluginDirectoryDll = Path.Combine(pluginRoot, alias, $"{alias}.dll");
-            if (File.Exists(pluginDirectoryDll)) return [Path.GetFullPath(pluginDirectoryDll)];
-
-            var pluginDirectory = Path.Combine(pluginRoot, alias);
-            if (!Directory.Exists(pluginDirectory)) continue;
-            var directoryCandidates = ResolvePluginDirectoryCandidates(pluginDirectory, normalizedInput);
-            if (directoryCandidates.Count > 0) return directoryCandidates;
-        }
-
-        var inputAliases = GetPluginNameAliases(normalizedInput).ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        return
-        [
-            .. EnumeratePluginEntryAssemblies(pluginRoot, probeMetadata: false)
-                .Where(path =>
-                {
-                    var fileName = Path.GetFileNameWithoutExtension(path);
-                    var directoryName = new DirectoryInfo(Path.GetDirectoryName(path) ?? pluginRoot).Name;
-                    var pluginName = TryProbePluginInfoFile(path)?.Id;
-                    return NameMatches(fileName, inputAliases) ||
-                           (NameMatches(directoryName, inputAliases) &&
-                            string.Equals(fileName, directoryName, StringComparison.OrdinalIgnoreCase)) ||
-                           NameMatches(pluginName, inputAliases);
-                })
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-        ];
-    }
-
-    private List<string> ResolvePluginDirectoryCandidates(string pluginDirectory, string pluginNameOrPath)
-    {
-        var directoryName = new DirectoryInfo(pluginDirectory).Name;
-        var inputName =
-            Path.GetFileName(pluginNameOrPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-        var aliases = GetPluginNameAliases(inputName).Concat(GetPluginNameAliases(directoryName))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        var sameNameDll = Path.Combine(pluginDirectory, $"{directoryName}.dll");
-        if (File.Exists(sameNameDll)) return [Path.GetFullPath(sameNameDll)];
-
-        var pluginDlls = Directory.EnumerateFiles(pluginDirectory, "*.dll", SearchOption.TopDirectoryOnly)
-            .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
-            .Where(path =>
-            {
-                var fileName = Path.GetFileNameWithoutExtension(path);
-                if (NameMatches(fileName, aliases)) return true;
-
-                var pluginName = TryProbePluginInfoFile(path)?.Id;
-                return NameMatches(pluginName, aliases);
-            })
-            .Select(Path.GetFullPath)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        if (pluginDlls.Count > 0) return pluginDlls;
-
-        var loadableDlls = Directory.EnumerateFiles(pluginDirectory, "*.dll", SearchOption.TopDirectoryOnly)
-            .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
-            .Where(path => TryProbePluginInfoFile(path) is not null)
-            .Select(Path.GetFullPath)
-            .ToList();
-
-        return loadableDlls.Count == 1 ? loadableDlls : [];
-    }
-
-    private static IEnumerable<string> GetPluginNameAliases(string name)
-    {
-        if (string.IsNullOrWhiteSpace(name)) yield break;
-
-        yield return name;
-
-        const string shiroBotPrefix = "ShiroBot.";
-        if (name.StartsWith(shiroBotPrefix, StringComparison.OrdinalIgnoreCase) && name.Length > shiroBotPrefix.Length)
-            yield return name[shiroBotPrefix.Length..];
-    }
-
-    private static bool NameMatches(string? candidate, HashSet<string> aliases)
-    {
-        if (string.IsNullOrWhiteSpace(candidate)) return false;
-        if (aliases.Contains(candidate)) return true;
-
-        return candidate.StartsWith("ShiroBot.", StringComparison.OrdinalIgnoreCase) &&
-               aliases.Contains(candidate["ShiroBot.".Length..]);
-    }
+        => _discovery.Resolve(pluginRoot, pluginNameOrPath);
 
     /// <summary>Probes metadata without loading the assembly; file changes invalidate cached results.</summary>
     internal PluginProbeInfo? TryProbePluginInfoFile(string assemblyPath)
-    {
-        var fullPath = Path.GetFullPath(assemblyPath);
-        if (!File.Exists(fullPath))
-        {
-            RemoveProbeCache(fullPath);
-            return null;
-        }
-
-        var fileInfo = new FileInfo(fullPath);
-        if (_probeCache.TryGetValue(fullPath, out var cached) &&
-            cached.Length == fileInfo.Length &&
-            cached.LastWriteTimeUtc == fileInfo.LastWriteTimeUtc)
-            return cached.Info;
-
-        var info = PluginMetadataReader.TryRead(fullPath);
-        _probeCache[fullPath] = new PluginProbeCacheEntry(fileInfo.Length, fileInfo.LastWriteTimeUtc, info);
-        return info;
-    }
+        => _discovery.Read(assemblyPath);
 
     private sealed record PreparedPlugin(string AssemblyPath, PluginProbeInfo Info);
 }

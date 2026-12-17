@@ -118,7 +118,7 @@ internal static class PluginCatalog
         var pluginRoot = Path.GetFullPath(pluginRootPath);
         if (!Directory.Exists(pluginRoot)) yield break;
 
-        // Probe through the manager's file-version cache below. The default enumerator
+        // Probe through the shared discovery cache below. The default enumerator
         // probes DLLs itself, bypassing that cache on every Dashboard refresh.
         foreach (var path in PluginManager.EnumeratePluginEntryAssemblies(pluginRoot, false))
         {
