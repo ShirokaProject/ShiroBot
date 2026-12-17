@@ -377,7 +377,9 @@ internal sealed class PluginManager(
                 if (outcome != PluginUnloadOutcome.Unloaded || change.Kind == PluginChangeKind.Unload) return false;
             }
 
-            if (_isShuttingDown || token.IsCancellationRequested) return false;
+            // Once unloading starts, finish the replacement under this same lifecycle lock. A newer file event
+            // may cancel its debounce task, but must not strand a plugin that was already removed.
+            if (_isShuttingDown) return false;
             if (!await LoadPluginBatchCoreAsync([change.Path], dispatcher, routes).ConfigureAwait(false)) return false;
             CH.Success(change.Kind == PluginChangeKind.Reload
                 ? $"插件文件热重载成功: {change.Id}"

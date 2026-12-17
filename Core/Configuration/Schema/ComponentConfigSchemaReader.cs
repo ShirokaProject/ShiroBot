@@ -361,7 +361,7 @@ internal static class ComponentConfigSchemaReader
             };
             if (effect is null) continue;
 
-            var args = attribute.DecodeValue(MetadataAttributeTypeProvider.Instance);
+            var args = attribute.DecodeValue(new MetadataAttributeTypeProvider(reader));
             if (args.NamedArguments.Length != 0 ||
                 args.FixedArguments is not [{ Value: string field }, { Value: int comparison }, { Value: string value }] ||
                 string.IsNullOrWhiteSpace(field)) continue;
@@ -391,7 +391,7 @@ internal static class ComponentConfigSchemaReader
             var attribute = reader.GetCustomAttribute(handle);
             if (GetCustomAttributeTypeName(reader, attribute.Constructor) != nameof(ConfigFieldAttribute)) continue;
 
-            var args = attribute.DecodeValue(MetadataAttributeTypeProvider.Instance);
+            var args = attribute.DecodeValue(new MetadataAttributeTypeProvider(reader));
             var values = new Dictionary<string, object?>(StringComparer.Ordinal);
             foreach (var arg in args.NamedArguments)
                 if (arg.Name is not null) values[arg.Name] = Unwrap(arg.Value);
@@ -420,7 +420,7 @@ internal static class ComponentConfigSchemaReader
         return null;
 
         static object? Unwrap(object? value) =>
-            value is ImmutableArray<CustomAttributeTypedArgument<SerializationTypeCode>> array
+            value is ImmutableArray<CustomAttributeTypedArgument<MetadataAttributeType>> array
                 ? array.Select(item => Unwrap(item.Value)).ToArray()
                 : value;
     }

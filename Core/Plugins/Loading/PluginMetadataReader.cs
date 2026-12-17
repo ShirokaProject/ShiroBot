@@ -28,7 +28,7 @@ internal static class PluginMetadataReader
                     var attribute = reader.GetCustomAttribute(attributeHandle);
                     if (!IsPluginAttribute(reader, attribute)) continue;
 
-                    var info = Decode(FullName(reader, type.Namespace, type.Name), attribute);
+                    var info = Decode(reader, FullName(reader, type.Namespace, type.Name), attribute);
                     if (info is not null) return info;
                 }
             }
@@ -70,10 +70,10 @@ internal static class PluginMetadataReader
             reader.StringComparer.Equals(ns, typeof(BotPluginAttribute).Namespace!);
     }
 
-    private static PluginProbeInfo? Decode(string typeName, CustomAttribute attribute)
+    private static PluginProbeInfo? Decode(MetadataReader reader, string typeName, CustomAttribute attribute)
     {
-        var value = attribute.DecodeValue(MetadataAttributeTypeProvider.Instance);
-        if (value.FixedArguments is not [{ Type: SerializationTypeCode.String, Value: string id }] ||
+        var value = attribute.DecodeValue(new MetadataAttributeTypeProvider(reader));
+        if (value.FixedArguments is not [{ Type.Kind: SerializationTypeCode.String, Value: string id }] ||
             string.IsNullOrWhiteSpace(id)) return null;
 
         return new PluginProbeInfo(
@@ -100,7 +100,7 @@ internal static class PluginMetadataReader
             for (var i = value.NamedArguments.Length - 1; i >= 0; i--)
             {
                 var argument = value.NamedArguments[i];
-                if (argument.Type == kind && argument.Name == name) return argument.Value;
+                if (argument.Type.Kind == kind && argument.Name == name) return argument.Value;
             }
 
             return null;

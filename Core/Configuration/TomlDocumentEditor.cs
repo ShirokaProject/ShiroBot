@@ -149,8 +149,7 @@ internal static class TomlDocumentEditor
             var oldTable = original.Tables.FirstOrDefault(table =>
                 !matchedTables.Contains(table) &&
                 table.GetType() == newTable.GetType() &&
-                string.Equals(table.Name!.ToString().Trim(), newTable.Name!.ToString().Trim(),
-                    StringComparison.OrdinalIgnoreCase));
+                SamePath(table.Name!, newTable.Name!));
 
             if (oldTable is null)
             {
@@ -187,16 +186,14 @@ internal static class TomlDocumentEditor
             var additions = new StringBuilder();
             foreach (var newItem in newItems)
             {
-                var key = newItem.Key!.ToString().Trim();
                 if (isRoot && original.Tables.Any(table =>
-                        string.Equals(table.Name!.ToString().Trim(), key, StringComparison.OrdinalIgnoreCase)))
+                        SamePath(table.Name!, newItem.Key!)))
                     // Empty collection defaults serialize as `providers = []`, but existing
                     // configs may represent the same property with [[providers]] tables.
                     // Keep the user's table representation and never emit both TOML forms.
                     continue;
 
-                var oldItem = oldItems.FirstOrDefault(item =>
-                    string.Equals(item.Key!.ToString().Trim(), key, StringComparison.OrdinalIgnoreCase));
+                var oldItem = oldItems.FirstOrDefault(item => SamePath(item.Key!, newItem.Key!));
                 if (oldItem is null)
                 {
                     additions.Append(ConvertNewlines(newItem.ToString(), newline));
@@ -241,37 +238,20 @@ internal static class TomlDocumentEditor
     private static string Replace(string current, string[] pathParts, object? value, bool remove)
     {
         var fullName = string.Join('.', pathParts.Select(FormatTomlKey));
-        var parentName = string.Join('.', pathParts[..^1].Select(FormatTomlKey));
-        var leaf = pathParts[^1];
         var newline = current.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
         var document = SyntaxParser.ParseStrict(current);
         var removals = new List<(int Start, int End)>();
 
-        var parentItems = parentName.Length == 0
-            ? document.KeyValues
-            : document.Tables.OfType<TableSyntax>()
-                .FirstOrDefault(table => SameTomlName(table.Name!.ToString(), parentName))?.Items;
-        if (parentItems is not null)
-            // Preserve the concrete enumerator and ordered parsing/early-exit behavior.
-            // ReSharper disable once ForeachCanBeConvertedToQueryUsingAnotherGetEnumerator, ForeachCanBePartlyConvertedToQueryUsingAnotherGetEnumerator
-            foreach (var item in parentItems)
-            {
-                if (!SameTomlName(item.Key!.ToString(), leaf)) continue;
-                var end = item.EndOfLineToken is { } eol
-                    ? eol.Span.Offset + eol.Span.Length
-                    : item.Span.Offset + item.Span.Length;
-                removals.Add((item.Span.Offset, end));
-            }
-
-        var tables = document.Tables.ToList();
+        RemoveItems(document.KeyValues, []);
         var tableRanges = new List<(int Start, int End)>();
-        // Preserve the concrete enumerator and ordered parsing/early-exit behavior.
-        // ReSharper disable once ForeachCanBeConvertedToQueryUsingAnotherGetEnumerator, ForeachCanBePartlyConvertedToQueryUsingAnotherGetEnumerator
-        foreach (var table in tables)
+        foreach (var table in document.Tables)
         {
-            var name = table.Name!.ToString().Trim();
-            if (!SameTomlName(name, fullName) &&
-                !name.StartsWith(fullName + ".", StringComparison.OrdinalIgnoreCase)) continue;
+            var tablePath = Segments(table.Name!).ToArray();
+            if (!HasPrefix(tablePath, pathParts))
+            {
+                if (table is TableSyntax) RemoveItems(table.Items, tablePath);
+                continue;
+            }
             // Stop at the table's last key: comments and blank lines after it introduce what follows.
             var end = table.Items.ChildrenCount > 0
                 ? table.Items.GetChild(table.Items.ChildrenCount - 1) is { EndOfLineToken: { } eol }
@@ -333,15 +313,27 @@ internal static class TomlDocumentEditor
         var suffix = insertAt < updated.Length && updated[insertAt] is not ('\n' or '\r') ? newline : string.Empty;
         updated = updated.Insert(insertAt, prefix + block.TrimEnd('\r', '\n') + newline + suffix);
         return updated;
+
+        void RemoveItems(SyntaxList<KeyValueSyntax> items, string[] tablePath)
+        {
+            foreach (var item in items)
+            {
+                // A quoted segment containing a dot is one key, whereas a dotted key has several segments.
+                var itemPath = tablePath.Concat(Segments(item.Key!)).ToArray();
+                if (!HasPrefix(itemPath, pathParts)) continue;
+                var end = item.EndOfLineToken is { } eol
+                    ? eol.Span.Offset + eol.Span.Length
+                    : item.Span.Offset + item.Span.Length;
+                removals.Add((item.Span.Offset, end));
+            }
+        }
     }
 
-    private static bool SameTomlName(string left, string right)
-    {
-        return string.Equals(
-            string.Join('.', left.Split('.', StringSplitOptions.TrimEntries).Select(part => part.Trim('"'))),
-            string.Join('.', right.Split('.', StringSplitOptions.TrimEntries).Select(part => part.Trim('"'))),
-            StringComparison.OrdinalIgnoreCase);
-    }
+    private static bool SamePath(KeySyntax left, KeySyntax right) =>
+        Segments(left).SequenceEqual(Segments(right), StringComparer.OrdinalIgnoreCase);
+
+    private static bool HasPrefix(string[] path, string[] prefix) =>
+        path.Length >= prefix.Length && prefix.SequenceEqual(path.Take(prefix.Length), StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     ///     Plain keys first, then nested tables as their own <c>[path.key]</c> sections and arrays of tables as
