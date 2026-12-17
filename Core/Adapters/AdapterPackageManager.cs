@@ -17,7 +17,6 @@ internal sealed class AdapterPackageManager(string adapterRoot, string? coreConf
     private const int MaxArchiveEntries = 4096;
 
     // Package files are shared; descriptors/configs are host-owned and survive DLL updates.
-    private static readonly Lock ProtocolGate = new();
 
     private readonly string _root = Path.GetFullPath(adapterRoot);
 
@@ -117,6 +116,7 @@ internal sealed class AdapterPackageManager(string adapterRoot, string? coreConf
     public bool Materialize(InstalledAdapterPackage package)
     {
         var path = PackageConfigPath(package);
+        using var fileLock = ConfigFileLock.Acquire(path);
         if (AdapterInstanceStore.IsDeclared(path)) return false;
         if (File.Exists(path) && !File.Exists(path + ".pre-instances.bak"))
             File.Copy(path, path + ".pre-instances.bak", false);
@@ -157,7 +157,7 @@ internal sealed class AdapterPackageManager(string adapterRoot, string? coreConf
     public void SetPackageEnabled(string id, bool enabled)
     {
         var package = Get(id) ?? throw new InvalidOperationException($"未安装 Adapter 包: {id}");
-        lock (ProtocolGate)
+        using (ConfigFileLock.Acquire(CoreConfigPath))
         {
             var protocols = ReadProtocols().Where(value =>
                 !string.Equals(value.Trim(), package.Id, StringComparison.OrdinalIgnoreCase)).ToList();
@@ -494,7 +494,7 @@ internal sealed class AdapterPackageManager(string adapterRoot, string? coreConf
     /// <summary>Drops the package from the core config's protocols even when its files can no longer be read.</summary>
     private void DisableProtocol(string id)
     {
-        lock (ProtocolGate)
+        using (ConfigFileLock.Acquire(CoreConfigPath))
         {
             var current = ReadProtocols();
             var protocols = current.Where(value =>

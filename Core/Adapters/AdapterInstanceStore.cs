@@ -22,8 +22,6 @@ internal sealed class PackageAdapterConfig
 // The package config is authoritative; mutations preserve other instances and unknown connection fields.
 internal static class AdapterInstanceStore
 {
-    private static readonly Lock Gate = new();
-
     private static readonly TomlSerializerOptions Options = new()
         { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
 
@@ -68,7 +66,7 @@ internal static class AdapterInstanceStore
 
     public static void Write(string path, List<PackageAdapterInstance> instances, bool replaceLegacy = false)
     {
-        lock (Gate)
+        using (ConfigFileLock.Acquire(path))
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             var temporary = path + ".writing-" + Guid.NewGuid().ToString("N");
@@ -96,7 +94,7 @@ internal static class AdapterInstanceStore
 
     public static void Mutate(string path, Action<List<PackageAdapterInstance>> mutate)
     {
-        lock (Gate)
+        using (ConfigFileLock.Acquire(path))
         {
             var instances = Read(path);
             mutate(instances);
@@ -175,7 +173,7 @@ internal static class AdapterInstanceStore
 
     public static void Patch(string path, string id, Action<string> patch)
     {
-        lock (Gate)
+        using (ConfigFileLock.Acquire(path))
         {
             if (!IsDeclared(path))
             {

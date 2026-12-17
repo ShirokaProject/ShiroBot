@@ -150,7 +150,7 @@ internal static class ApiAccessGuardVerification
         using var hub = new HostLogHub();
         var web = new WebHostContext(origin, false);
         var bot = new BotContext(null, [], [], web, hub);
-        var endpoints = new HostHttpServer.DiagnosticsEndpoints(bot, null!, hub);
+        var endpoints = new DiagnosticsEndpoints(bot, null!, hub);
         // The test talks to loopback, so loopback is neither ignored nor a trusted proxy here.
         var config = new ApiHostConfig
         {
@@ -158,7 +158,7 @@ internal static class ApiAccessGuardVerification
             BanMaxFailures = 3, BanIgnore = [], TrustedProxies = []
         };
         var guard = new ApiAccessGuard(config, hub, null, (_, _) => Task.CompletedTask);
-        await using var server = new HostHttpServer(Options.Create(config), [endpoints], web, endpoints, guard);
+        await using var server = new HostHttpServer(Options.Create(config), [endpoints], web, guard);
         await server.StartAsync(CancellationToken.None);
         using var client = new HttpClient { BaseAddress = new Uri(origin) };
 
@@ -169,13 +169,14 @@ internal static class ApiAccessGuardVerification
         await Expect(HttpStatusCode.Unauthorized, "wrong");
         // Banned: even the right key is refused until the ban ends.
         await Expect(HttpStatusCode.Forbidden, "guard-test");
+        await Expect(HttpStatusCode.Forbidden, "guard-test", "/api/v1/debug/self");
         guard.Unban(null);
         await Expect(HttpStatusCode.OK, "guard-test");
         return;
 
-        async Task Expect(HttpStatusCode status, string? key)
+        async Task Expect(HttpStatusCode status, string? key, string path = "/api/v1/logs/sources")
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, "/api/v1/logs/sources");
+            using var request = new HttpRequestMessage(HttpMethod.Get, path);
             if (key is not null) request.Headers.Authorization = new("Bearer", key);
             using var response = await client.SendAsync(request);
             Check(response.StatusCode == status,

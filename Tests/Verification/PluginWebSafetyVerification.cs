@@ -114,7 +114,7 @@ internal static class PluginWebSafetyVerification
             builder.WebHost.UseUrls("http://127.0.0.1:0");
             await using (var app = builder.Build())
             {
-                new HostHttpServer.PluginPageEndpoints(Options.Create(new ApiHostConfig { Token = "web-json-key" }),
+                new PluginPageEndpoints(Options.Create(new ApiHostConfig { Token = "web-json-key" }),
                         manager)
                     .Map(app.MapGroup("/api/v1"));
                 await app.StartAsync();

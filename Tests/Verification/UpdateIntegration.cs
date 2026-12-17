@@ -11,17 +11,18 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Options;
 using ShiroBot.Adapters;
-using ShiroBot.Components.Reloading;
 using ShiroBot.Components.Updates;
 using ShiroBot.Configuration;
+using ShiroBot.Hosting;
 using ShiroBot.Hosting.Commands;
 using ShiroBot.Hosting.Context;
 using ShiroBot.Hosting.Events;
+using ShiroBot.Hosting.Files;
 using ShiroBot.Hosting.Http;
 using ShiroBot.Hosting.Logging;
 using ShiroBot.Hosting.Runtime;
+using ShiroBot.Hosting.Startup;
 using ShiroBot.Packages;
 using ShiroBot.Plugins;
 using ShiroBot.Plugins.Loading;
@@ -102,8 +103,7 @@ internal static class UpdateIntegration
             {
                 await host.InstallOldAsync("adapters",
                     Path.Combine(fixtureDirectory, "v1", "ShiroBot.UpdateProbe.dll"));
-                var command = typeof(HostCommandHandler).GetMethod("HandleAdapterCommandAsync",
-                    BindingFlags.Instance | BindingFlags.NonPublic)!;
+                var command = host.HttpServices.GetRequiredService<AdapterCommands>();
                 var created = await RunCommand("adapter", "create", AdapterId, "console-work");
                 Check(created.Contains("已创建停用实例", StringComparison.Ordinal), "Console create failed: " + created);
                 var work = host.AdapterPackages.GetInstance("console-work")!;
@@ -136,14 +136,12 @@ internal static class UpdateIntegration
                     sibling_unchanged = true, failure_releases_gate = true };
 
                 Task<string> RunCommand(params string[] arguments) =>
-                    (Task<string>)command.Invoke(host.Commands, [arguments])!;
+                    command.HandleAsync(arguments);
             });
             await Scenario("console-api-token", async host =>
             {
                 var token = "console-" + Guid.NewGuid().ToString("N");
-                typeof(HostCommandHandler).GetMethod("HandleApiCommand",
-                    BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(host.Commands,
-                    [new[] { "api", "token", token }]);
+                host.Commands.HandleApiCommand(["api", "token", token]);
                 var persisted = await new ConfigManager(Path.Combine(host.Root, "config.toml")).LoadCoreConfig();
                 Check(persisted.Api.Token == token, "Console token saved to a different config file");
                 using var rejected = await host.Client.GetAsync("auth");
@@ -546,7 +544,7 @@ internal static class UpdateIntegration
                       host.Plugins.ResolvePluginLoadCandidates(pluginRoot, entryPath).Count == 0,
                     "A plugin waiting for deletion can still be found for loading");
                 await host.Plugins.ScheduleLoadPluginByName(host.Dispatcher, host.Policy, entryPath);
-                await host.Plugins.LoadPluginsAsync([entryPath], host.Dispatcher, host.Policy);
+                await host.Plugins.LoadPluginBatchAsync([entryPath], host.Dispatcher, host.Policy);
                 Check(host.Plugins.GetLoadedPluginSnapshot().Count == 0, "A plugin waiting for deletion was loaded again");
                 await host.PostAsync($"/plugins/{PluginId}/enable", new { }, true);
                 var again = await host.PostAsync($"/plugins/{PluginId}/delete", new { });
@@ -872,6 +870,8 @@ internal static class UpdateIntegration
         {
             Updater.HttpClient = originalHttp;
             Updater.PluginUpdateApplier = null;
+            Updater.HostUpdateApplier = null;
+            Updater.Initialize((_, _, _, _) => Task.CompletedTask);
             await releases.StopAsync();
             await releases.DisposeAsync();
             await File.WriteAllTextAsync(Path.Combine(root, "report.json"),
@@ -961,6 +961,8 @@ internal static class UpdateIntegration
         public required HostCommandHandler Commands { get; init; }
         public required IHostedService Server { get; init; }
         public required ServiceProvider HttpServices { get; init; }
+        public required HostLogHub Logs { get; init; }
+        public required TemporaryFileManager TemporaryFiles { get; init; }
         public required HttpClient Client { get; init; }
 
         public async ValueTask DisposeAsync()
@@ -968,8 +970,10 @@ internal static class UpdateIntegration
             await Server.StopAsync(CancellationToken.None);
             await HttpServices.DisposeAsync();
             await Plugins.UnloadAllAsync(Dispatcher);
-            Plugins.BeginShutdown();
+            await Plugins.BeginShutdownAsync();
             await Adapters.StopForShutdownAsync();
+            TemporaryFiles.Dispose();
+            Logs.Dispose();
             Client.Dispose();
         }
 
@@ -985,56 +989,31 @@ internal static class UpdateIntegration
             var configManager = new ConfigManager(configPath);
             var config = new CoreConfig
                 { Api = new ApiHostConfig { ListenUrls = [origin], Token = "integration-test-key" } };
-            var web = new WebHostContext(origin, true);
-            var context = new BotContext(null, [], [], web);
-            var runtime = new HostRuntimeState(DateTimeOffset.UtcNow);
+            var settings = new HostConfiguration(root, configManager, config);
             var logs = new HostLogHub();
-            var shared = new SharedAssemblyResolver();
-            var models = new ModelPackageRegistry(shared);
-            var dispatcher = new HostEventDispatcher(new Lock(), context.ReplySubscriptions, runtime, logs);
-            var plugins = new PluginManager(context, shared, models, runtime, logs) { PluginRootPath = pluginRoot };
-            var adapters = new AdapterManager(adapterRoot, shared, models, context, new AdapterEventBridge(dispatcher),
-                runtime, logs);
-            var packages = new AdapterPackageManager(adapterRoot);
-            var coordinator = new ComponentReloadCoordinator(adapters);
-            plugins.EnableFileHotReload(dispatcher, config.PluginRoutes);
-            Updater.PluginUpdateApplier = async (request, token) =>
-            {
-                var result = await PluginUpdateService.ApplyAsync(plugins, dispatcher, config.PluginRoutes,
-                    request.PluginName,
-                    request.AssetDownloadUrl!, Path.GetFileName(new Uri(request.AssetDownloadUrl!).LocalPath),
-                    request.LatestVersion, token);
-                Console.WriteLine(result.Message);
-            };
-            var services = new ServiceCollection();
-            services.AddSingleton(Options.Create(config.Api));
-            services.AddSingleton(configManager);
-            services.AddSingleton(plugins);
-            services.AddSingleton(dispatcher);
-            services.AddSingleton(config.PluginRoutes);
-            services.AddSingleton(web);
-            services.AddSingleton(runtime);
-            services.AddSingleton(logs);
-            services.AddSingleton(context);
-            services.AddSingleton(models);
-            services.AddSingleton(adapters);
-            services.AddSingleton(coordinator);
-            services.AddSingleton(packages);
-            services.AddSingleton(new HostPowerControl(() => { }));
-            services.AddSingleton(config);
-            services.AddSingleton<HostCommandHandler>();
-            services.AddHostHttpServer();
-            var httpServices = services.BuildServiceProvider(new ServiceProviderOptions
-                { ValidateScopes = true, ValidateOnBuild = true });
+            var files = new TemporaryFileManager(settings.CacheDirectory);
+            var httpServices = new ServiceCollection()
+                .AddShiroBot(settings, new HostPowerControl(() => { }), logs, files)
+                .BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
             var server = httpServices.GetRequiredService<IHostedService>();
+            var plugins = httpServices.GetRequiredService<PluginManager>();
+            var dispatcher = httpServices.GetRequiredService<HostEventDispatcher>();
+            var adapters = httpServices.GetRequiredService<AdapterManager>();
+            var packages = httpServices.GetRequiredService<AdapterPackageManager>();
             var commands = httpServices.GetRequiredService<HostCommandHandler>();
             try
             {
+                plugins.PluginRootPath = pluginRoot;
+                plugins.EnableFileHotReload(dispatcher, config.PluginRoutes);
+                httpServices.GetRequiredService<HostUpdates>().Initialize();
                 await server.StartAsync(CancellationToken.None);
             }
             catch
             {
+                await plugins.BeginShutdownAsync();
                 await httpServices.DisposeAsync();
+                files.Dispose();
+                logs.Dispose();
                 throw;
             }
 
@@ -1046,8 +1025,7 @@ internal static class UpdateIntegration
             {
                 Root = root, Plugins = plugins, Dispatcher = dispatcher, Adapters = adapters,
                 AdapterPackages = packages, Policy = config.PluginRoutes, Commands = commands, Server = server,
-                HttpServices = httpServices,
-                Client = client
+                HttpServices = httpServices, Logs = logs, TemporaryFiles = files, Client = client
             };
         }
 
@@ -1093,8 +1071,7 @@ internal static class UpdateIntegration
 
         public Task<string> ConsolePluginUpdateAsync(params string[] arguments)
         {
-            return (Task<string>)typeof(HostCommandHandler).GetMethod("HandlePluginCommandAsync",
-                BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(Commands, [arguments])!;
+            return HttpServices.GetRequiredService<PluginCommands>().HandleAsync(arguments);
         }
 
         public void AssertPluginVersion(string version)
@@ -1175,7 +1152,7 @@ internal static class UpdateIntegration
             else
             {
                 var configPath = Path.Combine(folder, "config.toml");
-                Check(Convert.ToInt64(HostHttpServer.LoadTomlObject(configPath)["user"]) == 42 &&
+                Check(Convert.ToInt64(ComponentConfigFile.Read(configPath)["user"]) == 42 &&
                       File.ReadAllText(configPath).Contains("# retain me"), "User configuration was overwritten");
             }
 

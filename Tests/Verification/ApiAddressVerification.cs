@@ -1,7 +1,5 @@
-using System.Reflection;
 using System.Text.Json;
 using ShiroBot.Configuration;
-using ShiroBot.Hosting.Http;
 
 namespace ShiroBot.Verification;
 
@@ -15,7 +13,7 @@ internal static class ApiAddressVerification
                      "http://127.0.0.1:7001", "http://0.0.0.0:7001", "https://localhost:443/", "http://*:7001",
                      "http://+:80", "http://[::]:7001", "http://bot.example.com"
                  ])
-            if (HostHttpServer.NormalizeUrls([url], "监听地址", true).Single() != url)
+            if (CoreConfigService.NormalizeUrls([url], "监听地址", true).Single() != url)
                 throw new Exception($"Rejected valid listen address {url}");
 
         foreach (var url in (string[])
@@ -24,14 +22,14 @@ internal static class ApiAddressVerification
                      "http://127.0.0.1:70000", "http://127.0.0.1:7001/base", "http://",
                      "http://bad host:7001"
                  ])
-            Expect.Throws(() => HostHttpServer.NormalizeUrls([url], "监听地址", true), url);
+            Expect.Throws(() => CoreConfigService.NormalizeUrls([url], "监听地址", true), url);
 
-        if (!HostHttpServer.NormalizeUrls(["https://bot.example.com/shiro", " http://a.example.com "], "外部基础 URL", false)
+        if (!CoreConfigService.NormalizeUrls(["https://bot.example.com/shiro", " http://a.example.com "], "外部基础 URL", false)
                 .SequenceEqual(["https://bot.example.com/shiro", "http://a.example.com"]))
             throw new Exception("Public base URLs were not kept or trimmed");
         foreach (var url in (string[]) ["kjdkjds", "http", "https://bot.example.com/?a=1", "mailto:a@b.c"])
-            Expect.Throws(() => HostHttpServer.NormalizeUrls([url], "外部基础 URL", false), url);
-        if (HostHttpServer.NormalizeUrls(["", "  ", "http://127.0.0.1:7001", "http://127.0.0.1:7001"], "监听地址", true)
+            Expect.Throws(() => CoreConfigService.NormalizeUrls([url], "外部基础 URL", false), url);
+        if (CoreConfigService.NormalizeUrls(["", "  ", "http://127.0.0.1:7001", "http://127.0.0.1:7001"], "监听地址", true)
                 .Length != 1)
             throw new Exception("Blank or repeated addresses were kept");
 
@@ -43,13 +41,17 @@ internal static class ApiAddressVerification
             var manager = new ConfigManager(path);
             manager.SaveConfig(path, new CoreConfig());
             var before = File.ReadAllText(path);
-            var error = Expect.Throws(() => Patch(manager, path,
+            var error = Expect.Throws(() => Patch(manager,
                 "{\"showid\":true,\"api\":{\"listen_urls\":[\"http://0.0.0.0:7002\",\"asdnjasnj\"]}}"), "patch");
             if (!error.Contains("asdnjasnj", StringComparison.Ordinal))
                 throw new Exception("The error did not name the bad address: " + error);
             if (File.ReadAllText(path) != before) throw new Exception("A rejected address still changed the file");
 
-            Patch(manager, path, "{\"api\":{\"listen_urls\":[\" http://0.0.0.0:7002 \",\"\"],\"public_base_url\":[]}}");
+            Expect.Throws(() => Patch(manager,
+                """{"showid":true,"update":{"plugins":true,"exclude_plugins":false}}"""), "update.exclusions");
+            if (File.ReadAllText(path) != before) throw new Exception("A late validation failure changed the file");
+
+            Patch(manager, "{\"api\":{\"listen_urls\":[\" http://0.0.0.0:7002 \",\"\"],\"public_base_url\":[]}}");
             var saved = File.ReadAllText(path);
             if (!saved.Contains("listen_urls = [\"http://0.0.0.0:7002\"]", StringComparison.Ordinal))
                 throw new Exception("A valid address was not saved trimmed: " + saved);
@@ -62,11 +64,10 @@ internal static class ApiAddressVerification
         Console.WriteLine("API address validation verification passed.");
     }
 
-    private static void Patch(ConfigManager manager, string path, string json)
+    private static void Patch(ConfigManager manager, string json)
     {
         using var document = JsonDocument.Parse(json);
-        typeof(HostHttpServer).GetMethod("ApplyConfigPatch", BindingFlags.Static | BindingFlags.NonPublic)!
-            .Invoke(null, [document.RootElement, new ApiHostConfig { Token = "fixture" }, manager, path]);
+        new CoreConfigService(manager).ApplyPatch(document.RootElement, new ApiHostConfig { Token = "fixture" });
     }
 
     private static class Expect
@@ -77,11 +78,9 @@ internal static class ApiAddressVerification
             {
                 action();
             }
-            catch (Exception exception)
+            catch (InvalidOperationException exception)
             {
-                var inner = exception is TargetInvocationException { InnerException: { } cause } ? cause : exception;
-                if (inner is InvalidOperationException) return inner.Message;
-                throw;
+                return exception.Message;
             }
 
             throw new Exception($"Accepted invalid address {what}");

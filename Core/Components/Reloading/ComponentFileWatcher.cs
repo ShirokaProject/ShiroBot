@@ -1,81 +1,57 @@
-using System.Collections.Concurrent;
 using ShiroBot.SDK.Abstractions;
 
 namespace ShiroBot.Components.Reloading;
 
-internal sealed class ComponentFileWatcher : IDisposable
+/// <summary>Watch only the adapter entry points selected by startup. An overflow never discovers new adapters.</summary>
+internal sealed class ComponentFileWatcher : IAsyncDisposable
 {
-    private readonly Timer _adapterTimer;
-    private readonly FileSystemWatcher[] _adapterWatchers;
-    private readonly ConcurrentDictionary<string, byte> _changedAdapterPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly FileChangeQueue _queue = new();
+    private readonly List<FileSystemWatcher> _watchers = [];
     private readonly ComponentReloadCoordinator _coordinator;
-    private int _disposed;
 
-    public ComponentFileWatcher(
-        IEnumerable<string> adapterPaths,
-        ComponentReloadCoordinator coordinator)
+    public ComponentFileWatcher(IEnumerable<string> adapterPaths, ComponentReloadCoordinator coordinator)
     {
         _coordinator = coordinator;
-        var resolvedAdapterPaths = adapterPaths.Select(Path.GetFullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        _adapterTimer = new Timer(state => _ = ReloadAdapterAsync(), null, Timeout.Infinite, Timeout.Infinite);
-
-        _adapterWatchers =
-        [
-            .. resolvedAdapterPaths
-                .Select(Path.GetDirectoryName)
-                .Where(directory => directory is not null)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .Select(directory => CreateWatcher(directory!, false, path =>
-                {
-                    var fullPath = Path.GetFullPath(path);
-                    if (!resolvedAdapterPaths.Contains(fullPath)) return;
-                    _changedAdapterPaths[fullPath] = 0;
-                    _adapterTimer.Change(750, Timeout.Infinite);
-                }))
-        ];
-    }
-
-    public void Dispose()
-    {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        foreach (var watcher in _adapterWatchers) watcher.Dispose();
-        _adapterTimer.Dispose();
-    }
-
-    private async Task ReloadAdapterAsync()
-    {
-        if (Volatile.Read(ref _disposed) != 0) return;
-        // Only the adapter whose DLL changed is reloaded; the others keep their connections.
-        foreach (var path in _changedAdapterPaths.Keys)
+        try
         {
-            if (!_changedAdapterPaths.TryRemove(path, out _)) continue;
-            try
+            foreach (var group in adapterPaths.Select(Path.GetFullPath)
+                         .GroupBy(path => Path.GetDirectoryName(path)!, StringComparer.OrdinalIgnoreCase))
             {
-                if (await _coordinator.ReloadChangedAdapterAsync(path).ConfigureAwait(false))
-                    BotLog.Info($"检测到 Adapter 文件变化，热重载完成: {Path.GetFileName(path)}");
+                var paths = group.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                _watchers.Add(DirectoryChange.Watch(group.Key, "*.dll", false, change => OnChange(change, paths)));
             }
-            catch (Exception ex)
-            {
-                BotLog.Error($"Adapter 自动热重载失败: {Path.GetFileName(path)} - {ex.Message}");
-            }
+        }
+        catch
+        {
+            foreach (var watcher in _watchers) watcher.Dispose();
+            _ = _queue.StopAsync();
+            throw;
         }
     }
 
-    private static FileSystemWatcher CreateWatcher(
-        string path,
-        bool includeSubdirectories,
-        Action<string> schedule)
+    private void OnChange(DirectoryChange change, HashSet<string> paths)
     {
-        var watcher = new FileSystemWatcher(path, "*.dll")
+        if (change.Kind == DirectoryChangeKind.Rescan)
         {
-            IncludeSubdirectories = includeSubdirectories,
-            NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
-            EnableRaisingEvents = true
-        };
-        watcher.Changed += (_, e) => schedule(e.FullPath);
-        watcher.Created += (_, e) => schedule(e.FullPath);
-        watcher.Deleted += (_, e) => schedule(e.FullPath);
-        watcher.Renamed += (_, e) => schedule(e.FullPath);
-        return watcher;
+            BotLog.Warning($"适配器目录监听异常，重新检查在用 DLL: {change.Path} - {change.Error?.Message}");
+            foreach (var path in paths) _queue.Schedule(path, ReloadAsync);
+            return;
+        }
+
+        if (paths.Contains(change.Path)) _queue.Schedule(change.Path, ReloadAsync);
+        if (change.OldPath is { } old && paths.Contains(old)) _queue.Schedule(old, ReloadAsync);
+    }
+
+    private async Task ReloadAsync(string path, CancellationToken token)
+    {
+        if (!await FileChangeQueue.WaitForFileAsync(path, token).ConfigureAwait(false)) return;
+        if (await _coordinator.ReloadChangedAdapterAsync(path, token).ConfigureAwait(false))
+            BotLog.Info($"检测到 Adapter 文件变化，热重载完成: {Path.GetFileName(path)}");
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        foreach (var watcher in _watchers) watcher.Dispose();
+        await _queue.StopAsync().ConfigureAwait(false);
     }
 }

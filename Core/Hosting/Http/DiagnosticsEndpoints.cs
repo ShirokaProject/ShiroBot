@@ -1,0 +1,183 @@
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Routing;
+using ShiroBot.Hosting.Context;
+using ShiroBot.Hosting.Events;
+using ShiroBot.Hosting.Logging;
+using ShiroBot.SDK.Models;
+
+namespace ShiroBot.Hosting.Http;
+
+internal sealed class DiagnosticsEndpoints(
+    BotContext botContext,
+    HostEventDispatcher eventDispatcher,
+    HostLogHub logHub) : IHostApiEndpoints
+{
+    public void Map(RouteGroupBuilder api)
+    {
+        MapLogs(api);
+        MapDirectory(api);
+        MapDebug(api.MapGroup("/debug"));
+    }
+
+    private void MapLogs(RouteGroupBuilder api)
+    {
+        api.MapGet("/logs/sources", () => Results.Ok(logHub.GetSources()));
+        api.MapGet("/logs/stream", async context =>
+        {
+            var source = context.Request.Query.TryGetValue("source", out var sourceValues)
+                ? sourceValues.ToString()
+                : "all";
+            var tail = context.Request.Query.TryGetValue("tail", out var tailValues) &&
+                       int.TryParse(tailValues.ToString(), out var parsedTail)
+                ? parsedTail
+                : 100;
+
+            context.Response.ContentType = "text/event-stream";
+            context.Response.Headers.CacheControl = "no-cache, no-transform";
+            context.Response.Headers["X-Accel-Buffering"] = "no";
+            context.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+            try
+            {
+                await logHub.StreamAsync(context.Response.Body, source, tail, context.RequestAborted).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested) { }
+            catch (Exception error) when (error is IOException or OperationCanceledException)
+            {
+                context.Abort(); // Slow/disconnected clients reconnect and receive a fresh bounded history.
+            }
+        });
+    }
+
+    private void MapDirectory(RouteGroupBuilder api)
+    {
+        var directory = new ContactDirectory(botContext);
+
+        api.MapGet("/directory/{kind}", async (string kind, HttpContext context) =>
+        {
+            DirectoryKind? parsed = kind.ToLowerInvariant() switch
+            {
+                "users" => DirectoryKind.Users,
+                "groups" => DirectoryKind.Groups,
+                _ => null
+            };
+            if (parsed is not { } directoryKind)
+                return Results.NotFound(new { error = "directory_not_found", message = "目录只支持 users 或 groups。" });
+
+            var refresh = context.Request.Query.TryGetValue("refresh", out var value) && value == "1";
+            var listing = await directory.GetAsync(directoryKind, refresh, context.RequestAborted)
+                .ConfigureAwait(false);
+            return Results.Ok(new
+            {
+                entries = listing.Entries.Select(entry => new
+                {
+                    instance = entry.Instance,
+                    instance_name = entry.InstanceName,
+                    id = entry.Id,
+                    name = entry.Name
+                }),
+                unavailable = listing.Unavailable.Select(gap => new
+                {
+                    instance = gap.Instance,
+                    instance_name = gap.InstanceName,
+                    reason = gap.Reason
+                })
+            });
+        });
+    }
+
+    private void MapDebug(RouteGroupBuilder debug)
+    {
+        // 适配器信息:平台 + 登录账号
+        debug.MapGet("/self", async () =>
+        {
+            var self = await botContext.User.GetSelfAsync().ConfigureAwait(false);
+            return Results.Ok(new
+            {
+                platform = botContext.Platform,
+                id = self.Id,
+                name = self.Name
+            });
+        });
+
+        // 群/频道列表
+        debug.MapGet("/channels", async () =>
+        {
+            var channels = await botContext.Channel.GetChannelsAsync().ConfigureAwait(false);
+            return Results.Ok(channels.Select(channel => new
+            {
+                id = channel.Id,
+                type = channel.Type.ToString(),
+                name = channel.Name
+            }));
+        });
+
+        // 发送消息:{ "channel_id": "...", "channel_type": "group|direct", "text": "..." }
+        debug.MapPost("/send", async (HttpContext context) =>
+        {
+            using var document = await JsonDocument.ParseAsync(context.Request.Body).ConfigureAwait(false);
+            var root = document.RootElement;
+
+            var channelId = root.TryGetProperty("channel_id", out var idProperty) ? idProperty.GetString() : null;
+            var text = root.TryGetProperty("text", out var textProperty) ? textProperty.GetString() : null;
+            if (string.IsNullOrWhiteSpace(channelId) || string.IsNullOrEmpty(text))
+                return Results.BadRequest(new ApiError("invalid_request", "channel_id 和 text 必填。"));
+
+            var channelType = root.TryGetProperty("channel_type", out var typeProperty)
+                ? typeProperty.GetString()
+                : "group";
+
+            try
+            {
+                var sent = string.Equals(channelType, "direct", StringComparison.OrdinalIgnoreCase)
+                    ? await botContext.Message.SendDirectMessageAsync(channelId, text).ConfigureAwait(false)
+                    : await botContext.Message.SendGroupMessageAsync(channelId, text).ConfigureAwait(false);
+
+                return Results.Ok(new { ok = true, message_id = sent.MessageId, timestamp = sent.Timestamp });
+            }
+            catch (Exception ex)
+            {
+                return Results.Json(
+                    new ApiError("send_failed", $"{ex.GetType().Name}: {ex.Message}"),
+                    statusCode: StatusCodes.Status502BadGateway);
+            }
+        });
+
+        // 注入模拟消息事件到插件管线:{ "channel_id": "...", "user_id": "...", "text": "...", "direct": false }
+        debug.MapPost("/inject", async (HttpContext context) =>
+        {
+            using var document = await JsonDocument.ParseAsync(context.Request.Body).ConfigureAwait(false);
+            var root = document.RootElement;
+
+            var text = root.TryGetProperty("text", out var textProperty) ? textProperty.GetString() : null;
+            if (string.IsNullOrEmpty(text)) return Results.BadRequest(new ApiError("invalid_request", "text 必填。"));
+
+            var userId = root.TryGetProperty("user_id", out var userProperty)
+                ? userProperty.GetString() ?? "10000"
+                : "10000";
+            var channelId = root.TryGetProperty("channel_id", out var channelProperty)
+                ? channelProperty.GetString() ?? "10000"
+                : "10000";
+            var direct = root.TryGetProperty("direct", out var directProperty) && directProperty.GetBoolean();
+
+            var message = new MessageEvent
+            {
+                Platform = botContext.Platform,
+                SelfId = null,
+                MessageId = Random.Shared.NextInt64(100000, 999999).ToString(),
+                Channel = direct
+                    ? Channel.Direct(userId)
+                    : new Channel(channelId, ChannelType.Group) { Name = "debug", GuildId = channelId },
+                Sender = new User(userId) { Name = "DebugUser" },
+                Member = direct ? null : new Member(new User(userId) { Name = "DebugUser" }),
+                Segments = [new TextSegment(text)],
+                Timestamp = DateTimeOffset.UtcNow
+            };
+
+            await eventDispatcher.PublishAsync(message).ConfigureAwait(false);
+            return Results.Ok(new { ok = true, injected_message_id = message.MessageId });
+        });
+    }
+}

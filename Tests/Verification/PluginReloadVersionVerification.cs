@@ -35,7 +35,7 @@ internal static class PluginReloadVersionVerification
         try
         {
             File.Copy(Path.Combine(fixtureDirectory, "v1", "ShiroBot.UpdateProbe.dll"), path);
-            await plugins.LoadPluginsAsync([path], dispatcher, new PluginRouteConfig());
+            await plugins.LoadPluginBatchAsync([path], dispatcher, new PluginRouteConfig());
             AssertVersion("1.0.0");
             oldAssembly = plugins.GetLoadedPluginSnapshot().Single().PluginAssembly!;
             // Intentionally pin v1's assembly to reproduce an incomplete collectible unload.

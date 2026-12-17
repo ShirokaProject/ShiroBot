@@ -6,7 +6,6 @@ using System.Text.Json;
 using System.Threading.Channels;
 using ShiroBot.Configuration;
 using ShiroBot.Hosting.Context;
-using ShiroBot.Hosting.Http;
 using ShiroBot.Hosting.Logging;
 
 namespace ShiroBot.Verification;
@@ -171,8 +170,8 @@ internal static class LocalLogVerification
         using var hub = new HostLogHub();
         using var watch = new CoreConfigWatcher(path, active, bot, hub, root);
         using var document = JsonDocument.Parse("{\"logs\":{\"save_to_file\":true,\"retention_days\":3}}");
-        var apply = typeof(HostHttpServer).GetMethod("ApplyConfigPatch", BindingFlags.Static | BindingFlags.NonPublic)!;
-        apply.Invoke(null, [document.RootElement, active.Api, manager, path]);
+        var settings = new CoreConfigService(manager);
+        settings.ApplyPatch(document.RootElement, active.Api);
         for (var attempt = 0; attempt < 100 && !hub.IsFileLogging; attempt++) await Task.Delay(50);
         if (!hub.IsFileLogging || active.Logs.RetentionDays != 3)
             throw new Exception("Local log settings did not hot reload");
@@ -187,10 +186,10 @@ internal static class LocalLogVerification
             using var invalid = JsonDocument.Parse(json);
             try
             {
-                apply.Invoke(null, [invalid.RootElement, active.Api, manager, path]);
+                settings.ApplyPatch(invalid.RootElement, active.Api);
                 throw new Exception("Invalid log settings accepted");
             }
-            catch (TargetInvocationException error) when (error.InnerException is InvalidOperationException)
+            catch (InvalidOperationException)
             {
             }
 
@@ -198,9 +197,7 @@ internal static class LocalLogVerification
                 throw new Exception("Rejected log config partially modified the file");
         }
 
-        var schema =
-            typeof(HostHttpServer).GetMethod("GetCoreConfigSchema", BindingFlags.Static | BindingFlags.NonPublic)!
-                .Invoke(null, null);
+        var schema = CoreConfigService.GetSchema();
         var fields = JsonSerializer.SerializeToElement(schema, SchemaJsonOptions);
         if (!fields.EnumerateArray().Any(item =>
                 item.GetProperty("key").GetString() == "logs" && item.GetProperty("group_id").GetString() == "logs"))

@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using ShiroBot.Adapters.Compatibility;
+using ShiroBot.Components.Reloading;
 using ShiroBot.Components.Updates;
 using ShiroBot.Hosting.Context;
 using ShiroBot.Hosting.Logging;
@@ -335,9 +336,9 @@ internal sealed partial class AdapterManager(
     ///     they were loaded from. Installs, updates and removals made by the host itself also raise file events;
     ///     those leave nothing to reload, and must not restart adapters.
     /// </summary>
-    public async Task<bool> ReloadChangedAsync(string assemblyPath)
+    public async Task<bool> ReloadChangedAsync(string assemblyPath, CancellationToken token = default)
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
+        await _gate.WaitAsync(token).ConfigureAwait(false);
         try
         {
             var path = Path.GetFullPath(assemblyPath);
@@ -351,17 +352,20 @@ internal sealed partial class AdapterManager(
                 ];
             }
 
-            var source = new FileInfo(path);
-            if (!source.Exists || source.Length == 0) return false;
-            entries =
-            [
-                .. entries.Where(entry => entry.SourceLength != source.Length ||
-                                          entry.SourceLastWriteTimeUtc != source.LastWriteTimeUtc)
-            ];
-            if (entries.Length == 0) return false;
-            foreach (var entry in entries) await ReloadEntryAsync(entry).ConfigureAwait(false);
+            if (entries.Length == 0 || !File.Exists(path) || new FileInfo(path).Length == 0 ||
+                StagedComponentUpdates.IsStagingPath(adapterRoot, path) ||
+                StagedComponentUpdates.IsPendingDeletion(adapterRoot, path)) return false;
+
+            // ZIP timestamps and lengths can survive replacement. Compare against what each instance actually runs.
+            var installed = FileChangeQueue.Fingerprint(path);
+            var changed = entries.Where(entry => !entry.SourceHash.Value.AsSpan().SequenceEqual(installed)).ToArray();
+            if (changed.Length == 0) return false;
+            token.ThrowIfCancellationRequested();
+            var succeeded = true;
+            foreach (var entry in changed)
+                succeeded &= await ReloadEntryAsync(entry).ConfigureAwait(false);
             UpdateRuntimeState();
-            return true;
+            return succeeded;
         }
         finally
         {
@@ -444,7 +448,7 @@ internal sealed partial class AdapterManager(
         }
     }
 
-    private async Task ReloadEntryAsync(AdapterEntry entry)
+    private async Task<bool> ReloadEntryAsync(AdapterEntry entry)
     {
         var shadowPath = entry.ShadowAssemblyPath ?? CreateReloadShadow(entry.AssemblyPath);
         try
@@ -466,6 +470,7 @@ internal sealed partial class AdapterManager(
         {
             await LoadCoreAsync(entry.AssemblyPath, entry.Metadata.Id, instanceId: entry.Id,
                 configPath: entry.ConfigPath, instanceName: entry.Name).ConfigureAwait(false);
+            return true;
         }
         catch (Exception reloadError)
         {
@@ -476,6 +481,7 @@ internal sealed partial class AdapterManager(
                 RecordError(entry.Id,
                     new InvalidOperationException(
                         $"Adapter reload failed; restored shadow copy: {reloadError.Message}"));
+                return false;
             }
             catch (Exception restoreError)
             {
@@ -1040,11 +1046,8 @@ internal sealed partial class AdapterManager(
         public string? ShadowRoot { get; } = shadowRoot;
         public string? ShadowAssemblyPath { get; } = shadowAssemblyPath;
 
-        // The installed file this instance was loaded from, to tell a real change from the host's own writes.
-        public long SourceLength { get; } = File.Exists(assemblyPath) ? new FileInfo(assemblyPath).Length : 0;
-
-        public DateTime SourceLastWriteTimeUtc { get; } =
-            File.Exists(assemblyPath) ? File.GetLastWriteTimeUtc(assemblyPath) : default;
+        // Hash the immutable copy only on a notification for this adapter, including after rollback.
+        public Lazy<byte[]> SourceHash { get; } = new(() => FileChangeQueue.Fingerprint(shadowAssemblyPath ?? assemblyPath));
 
         public void ReleaseRuntimeReferences()
         {

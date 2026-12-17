@@ -1,30 +1,34 @@
 using System.ComponentModel;
 using System.Diagnostics;
-using System.Security.Cryptography;
 using System.Text;
-using ShiroBot.Adapters;
-using ShiroBot.Components.Reloading;
+using Microsoft.Extensions.DependencyInjection;
 using ShiroBot.Configuration;
-using ShiroBot.Hosting.Events;
 using ShiroBot.Hosting.Http;
 using ShiroBot.Hosting.Runtime;
-using ShiroBot.Plugins;
 using ShiroBot.SDK.Plugin;
 using ShiroBot.Update;
 using CH = ShiroBot.Terminal.ConsoleOutput;
 
 namespace ShiroBot.Hosting.Commands;
 
-internal sealed partial class HostCommandHandler(
-    PluginManager pluginManager,
-    HostEventDispatcher eventDispatcher,
-    PluginRouteConfig routePolicy,
+internal static class HostCommandServices
+{
+    public static IServiceCollection AddHostCommands(this IServiceCollection services)
+    {
+        services.AddSingleton<CommandMarkets>();
+        services.AddSingleton<PluginCommands>();
+        services.AddSingleton<AdapterCommands>();
+        services.AddSingleton<HostCommandHandler>();
+        return services;
+    }
+}
+
+internal sealed class HostCommandHandler(
+    PluginCommands plugins,
+    AdapterCommands adapters,
+    CommandMarkets markets,
     CoreConfig coreConfig,
     ConfigManager configManager,
-    AdapterManager adapterManager,
-    ComponentReloadCoordinator reloadCoordinator,
-    AdapterPackageManager adapterPackages,
-    HostRuntimeState runtimeState,
     HostPowerControl powerControl,
     ApiAccessGuard? accessGuard = null)
 {
@@ -43,18 +47,35 @@ internal sealed partial class HostCommandHandler(
         new("quit", "退出程序")
     ];
 
-    public void RunConsoleLoop(
-        TaskCompletionSource<bool> exitRequested,
-        TaskCompletionSource<bool> consoleReady)
+    /// <summary>Commands that moved under plugin and adapter, with what to type now.</summary>
+    private static readonly Dictionary<string, string> MovedCommands = new(StringComparer.OrdinalIgnoreCase)
     {
-        consoleReady.TrySetResult(true);
-        RefreshMarketsInBackground();
+        ["plugins"] = "plugin list",
+        ["load"] = "plugin load",
+        ["unload"] = "plugin unload",
+        ["actions"] = "plugin actions",
+        ["action"] = "plugin action",
+        ["adapters"] = "adapter list",
+        ["help"] = "/（输入 / 列出全部命令）"
+    };
 
+    public Task StartAsync(Action onExit)
+    {
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Task.Run(() =>
+        {
+            ready.TrySetResult();
+            markets.RefreshInBackground();
+            RunConsoleLoop(onExit);
+        });
+        return ready.Task;
+    }
+
+    private void RunConsoleLoop(Action onExit)
+    {
         while (true)
         {
-            var input = CH.ReadPrompt(
-                "> ",
-                BuildCompletions);
+            var input = CH.ReadPrompt("> ", BuildCompletions);
             if (string.IsNullOrWhiteSpace(input)) continue;
 
             if (CH.IsEnabled ||
@@ -69,13 +90,13 @@ internal sealed partial class HostCommandHandler(
                     {
                         case "exit":
                         case "quit":
-                            exitRequested.TrySetResult(true);
+                            onExit();
                             return;
                         case "plugin":
-                            Print(HandlePluginCommandAsync(splitInput).GetAwaiter().GetResult());
+                            Print(plugins.HandleAsync(splitInput).GetAwaiter().GetResult());
                             break;
                         case "adapter":
-                            Print(HandleAdapterCommandAsync(splitInput).GetAwaiter().GetResult());
+                            Print(adapters.HandleAsync(splitInput).GetAwaiter().GetResult());
                             break;
                         case "restart":
                         {
@@ -96,7 +117,7 @@ internal sealed partial class HostCommandHandler(
                             CH.Info(OpenDashboard());
                             break;
                         case "update":
-                            Print(HandlePendingUpdateAsync(UpdateTarget.Host, [.. splitInput.Skip(1)], CheckHostUpdateAsync)
+                            Print(PendingUpdateCommand.HandleAsync(UpdateTarget.Host, [.. splitInput.Skip(1)], CheckHostUpdateAsync)
                                 .GetAwaiter().GetResult());
                             break;
                         case "path":
@@ -135,7 +156,7 @@ internal sealed partial class HostCommandHandler(
         }
     }
 
-    private string HandleApiCommand(string[] splitInput)
+    internal string HandleApiCommand(string[] splitInput)
     {
         if (splitInput.Length == 1) return BuildApiInfoText();
 
@@ -162,7 +183,7 @@ internal sealed partial class HostCommandHandler(
 
         coreConfig.Api.Token = splitInput.Length >= 3
             ? splitInput[2]
-            : GenerateApiKey();
+            : ApiHostConfig.GenerateToken();
         configManager.SaveConfig(configManager.CoreConfigPath, coreConfig);
 
         return "API 鉴权密钥已更新。" + Environment.NewLine + BuildApiInfoText();
@@ -187,87 +208,9 @@ internal sealed partial class HostCommandHandler(
             .TrimEnd();
     }
 
-    private static string GenerateApiKey()
-    {
-        Span<byte> bytes = stackalloc byte[32];
-        RandomNumberGenerator.Fill(bytes);
-        return Convert.ToHexString(bytes).ToLowerInvariant();
-    }
-
     private static void Print(string text)
     {
         if (!string.IsNullOrEmpty(text)) CH.Info(text);
-    }
-
-    private string BuildAdaptersText()
-    {
-        var instances = adapterPackages.ListInstances();
-        return instances.Count == 0
-            ? "当前没有已安装适配器实例。"
-            : string.Join("\n", instances.Select(instance =>
-                $"{instance.Id} | 包 {instance.PackageId} | {(adapterManager.LoadedIds.Contains(instance.Id, StringComparer.OrdinalIgnoreCase) ? "运行中" : "已停止")} | 配置 {instance.ConfigPath}"));
-    }
-
-    private async Task<string> HandleAdapterCommandAsync(string[] input)
-    {
-        if (input.Length < 2 || string.Equals(input[1], "list", StringComparison.OrdinalIgnoreCase))
-            return BuildAdaptersText();
-        if (string.Equals(input[1], "market", StringComparison.OrdinalIgnoreCase))
-            return await BuildAdapterMarketTextAsync();
-        if (string.Equals(input[1], "refresh", StringComparison.OrdinalIgnoreCase))
-            return $"适配器市场已刷新，共 {(await LoadAdapterMarketAsync()).Count} 个适配器。";
-        if (input.Length < 3) return AdapterUsage;
-        if (string.Equals(input[1], "install", StringComparison.OrdinalIgnoreCase))
-            return await InstallAdapterFromMarketAsync(input[2]);
-        try
-        {
-            switch (input[1].ToLowerInvariant())
-            {
-                case "actions":
-                    return string.Join(Environment.NewLine, (await adapterManager.GetActionsAsync(input[2]))
-                        .Select(x => $"{x.Id}: {x.Label} - {x.Description}"));
-                case "action":
-                    if (input.Length < 4) return "用法: adapter action <实例 ID> <操作 ID>";
-                    var actionResult = await adapterManager.ExecuteActionAsync(input[2], input[3]);
-                    return actionResult.Message + (string.IsNullOrWhiteSpace(actionResult.Details) ? "" : Environment.NewLine + actionResult.Details);
-
-                case "create":
-                    if (input.Length < 4) return "用法: adapter create <包 ID> <实例 ID>";
-                    var created = await reloadCoordinator.ExecuteAdapterMutationAsync(() =>
-                        adapterManager.CreateInstanceAsync(adapterPackages, input[2], input[3], null));
-                    return $"已创建停用实例 {created.Id}，请编辑 {created.ConfigPath}，然后 adapter start {created.Id}";
-                case "config":
-                    return adapterPackages.GetInstance(input[2])?.ConfigPath ?? $"未安装 Adapter 实例: {input[2]}";
-                case "remove":
-                    await reloadCoordinator.ExecuteAdapterMutationAsync(async () =>
-                    {
-                        await adapterManager.StopByIdAsync(input[2]);
-                        adapterPackages.DeleteInstance(input[2]);
-                        adapterManager.ForgetRemovedAdapter(input[2]);
-                    });
-                    return $"已删除 Adapter 实例: {input[2]}";
-                case "start":
-                    var package = adapterPackages.GetInstance(input[2]) ??
-                                  throw new InvalidOperationException($"未安装 Adapter: {input[2]}");
-                    if (!package.PackageEnabled)
-                        throw new InvalidOperationException($"适配器包 {package.PackageId} 已关闭，请先打开适配器。");
-                    await reloadCoordinator.ExecuteAdapterMutationAsync(() => adapterManager.LoadInstanceAsync(package));
-                    adapterPackages.SetInstanceEnabled(package.Id, true);
-                    return $"已启动 Adapter: {package.Id}";
-                case "stop":
-                    await reloadCoordinator.ExecuteAdapterMutationAsync(() => adapterManager.StopByIdAsync(input[2]));
-                    adapterPackages.SetInstanceEnabled(input[2], false);
-                    return $"已停止 Adapter: {input[2]}";
-                case "reload":
-                    await reloadCoordinator.ReloadAdapterByIdAsync(input[2]);
-                    return $"已重载 Adapter: {input[2]}";
-                default: return AdapterUsage;
-            }
-        }
-        catch (Exception ex)
-        {
-            return "Adapter 操作失败: " + ex.Message;
-        }
     }
 
     private async Task<string> CheckHostUpdateAsync()
@@ -282,102 +225,6 @@ internal sealed partial class HostCommandHandler(
             null, check.ReleaseUrl, check.ReleaseNotes, check.AssetDownloadUrl, check.AssetName);
         var id = await Updater.RequestHostUpdateAsync(update);
         return $"宿主: {check.CurrentVersion} -> {check.LatestVersion} ({check.AssetName})，更新任务 {id}";
-    }
-
-    private async Task<string> CheckPluginUpdatesAsync()
-    {
-        var plugins = pluginManager.GetLoadedPluginSnapshot()
-            .Where(plugin => !string.IsNullOrWhiteSpace(plugin.GithubRepo))
-            .ToList();
-
-        if (plugins.Count == 0) return "当前没有配置 GithubRepo 的已加载插件。";
-
-        var builder = new StringBuilder();
-        foreach (var plugin in plugins)
-            try
-            {
-                var update = await Updater.CheckGitHubPluginPackageUpdateAsync(plugin.GithubRepo!, plugin.Version);
-                if (update is null)
-                {
-                    builder.AppendLine($"{plugin.Name}: 已是最新版本 ({plugin.Version})");
-                    continue;
-                }
-
-                if (string.IsNullOrWhiteSpace(update.AssetDownloadUrl) || string.IsNullOrWhiteSpace(update.AssetName))
-                {
-                    builder.AppendLine($"{plugin.Name}: 发现 {update.LatestVersion}，但 release 中没有 .zip 或 .dll 插件包。");
-                    continue;
-                }
-
-                var request = new PluginUpdateRequest(
-                    plugin.Name,
-                    update.CurrentVersion,
-                    update.LatestVersion,
-                    update.ReleaseUrl,
-                    update.ReleaseNotes,
-                    update.AssetDownloadUrl,
-                    plugin.AssemblyPath);
-                var id = await Updater.RequestPluginUpdateAsync(request);
-
-                builder.AppendLine(
-                    $"{plugin.Name}: {update.CurrentVersion} -> {update.LatestVersion} ({update.AssetName})，更新任务 {id}");
-            }
-            catch (Exception ex)
-            {
-                builder.AppendLine($"{plugin.Name}: 检查失败 - {ex.Message}");
-            }
-
-        return builder.ToString().TrimEnd();
-    }
-
-    private async Task<string> BuildPluginActionListAsync()
-    {
-        var actions = await PluginActions.ListAllAsync(pluginManager).ConfigureAwait(false);
-        if (actions.Count == 0) return "当前没有插件注册操作。";
-
-        var nameWidth = actions.Max(entry => $"plugin action {entry.PluginId} {entry.Action.Id}".Length) + 2;
-        var text = new StringBuilder().AppendLine("插件操作").AppendLine(new string('-', 24));
-        foreach (var group in actions.GroupBy(entry => entry.PluginId, StringComparer.OrdinalIgnoreCase))
-        foreach (var (pluginId, action) in group)
-            text.Append("  ")
-                .Append($"plugin action {pluginId} {action.Id}".PadRight(nameWidth))
-                .AppendLine(string.IsNullOrWhiteSpace(action.Description) ? action.Label : action.Description);
-
-        return text.ToString().TrimEnd();
-    }
-
-    private async Task<string> ExecutePluginActionAsync(string[] arguments)
-    {
-        if (arguments.Length < 2) return "用法: plugin action <插件> <操作>，可用 plugin actions 查看列表";
-
-        var pluginId = arguments[0];
-        var actionId = arguments[1];
-        var plugin = PluginActions.FindPlugin(pluginManager, pluginId);
-        if (plugin is null) return $"未找到已加载插件: {pluginId}";
-
-        var actions = await PluginActions.ListAsync(plugin).ConfigureAwait(false);
-        if (actions is null) return $"插件 {pluginId} 正在卸载。";
-        var descriptor =
-            actions.FirstOrDefault(action => string.Equals(action.Id, actionId, StringComparison.OrdinalIgnoreCase));
-        if (descriptor is null) return $"未找到插件操作: {actionId}";
-
-        if (descriptor.RequiresConfirmation)
-        {
-            var prompt = string.IsNullOrWhiteSpace(descriptor.ConfirmationText)
-                ? $"确认执行 {descriptor.Label}?"
-                : descriptor.ConfirmationText;
-            var answer = CH.ReadPrompt($"{prompt} [y/N] ").Trim();
-            if (!string.Equals(answer, "y", StringComparison.OrdinalIgnoreCase)) return "已取消。";
-        }
-
-        var outcome = await PluginActions.ExecuteAsync(plugin, descriptor.Id).ConfigureAwait(false);
-        if (outcome.Result is not { } result) return outcome.Message;
-
-        var summary = result.Ok ? result.Message : $"操作失败: {result.Message}";
-        if (string.IsNullOrWhiteSpace(result.Details)) return summary;
-        // Details are meant to be read: they float above the prompt, headed like the Dashboard dialog.
-        CH.Notice(result.Title ?? descriptor.Label, summary, result.Details, !result.Ok);
-        return summary;
     }
 
     /// <summary>Opens the Dashboard in the default browser, signed in by its token link.</summary>
@@ -400,77 +247,17 @@ internal sealed partial class HostCommandHandler(
         }
     }
 
-    private static bool IsAlreadyLoadedCandidate(string candidate, HashSet<string> loadedPluginNames)
+    /// <summary>
+    ///     Every command line with its arguments; the console offers them a word at a time. Sub-commands get their own
+    ///     line so they are described, rather than shown only as a count of what follows.
+    /// </summary>
+    private IReadOnlyList<CH.ConsoleCommandOption> BuildCompletions()
     {
-        if (loadedPluginNames.Contains(candidate)) return true;
-
-        var withoutExtension = Path.GetFileNameWithoutExtension(candidate);
-        if (!string.IsNullOrWhiteSpace(withoutExtension) && loadedPluginNames.Contains(withoutExtension)) return true;
-
-        var directoryName = Path.GetDirectoryName(candidate.Replace('/', Path.DirectorySeparatorChar));
-        if (string.IsNullOrWhiteSpace(directoryName))
-        {
-            return false;
-        }
-
-        {
-            var lastDirectory = Path.GetFileName(directoryName);
-            if (!string.IsNullOrWhiteSpace(lastDirectory) && loadedPluginNames.Contains(lastDirectory)) return true;
-        }
-
-        return false;
-    }
-
-    private static string BuildLoadedPluginsText(List<LoadedPluginHandle> plugins)
-    {
-        if (plugins.Count == 0) return "当前没有已加载插件。";
-
-        var orderedPlugins = plugins
-            .OrderBy(plugin => plugin.Name, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        var builder = new StringBuilder()
-            .AppendLine("已加载插件")
-            .AppendLine("名称 | 版本 | 程序集文件大小");
-        long totalBytes = 0;
-
-        foreach (var plugin in orderedPlugins)
-        {
-            var bytes = plugin.GetLoadedAssemblyFileBytes();
-            totalBytes += bytes;
-            builder.Append(plugin.Name)
-                .Append(" | v")
-                .Append(plugin.Version)
-                .Append(" | ")
-                .AppendLine(FormatBytes(bytes));
-        }
-
-        builder.Append("合计 | ")
-            .Append(orderedPlugins.Count)
-            .Append(" 个 | ")
-            .AppendLine(FormatBytes(totalBytes));
-
-        using var process = Process.GetCurrentProcess();
-        builder.AppendLine()
-            .Append("进程工作集（宿主 + 适配器 + 全部插件）: ")
-            .Append(FormatBytes(process.WorkingSet64));
-
-        return builder.ToString();
-    }
-
-    private static string FormatBytes(long bytes)
-    {
-        string[] units = ["B", "KB", "MB", "GB"];
-        var value = (double)bytes;
-        var unitIndex = 0;
-
-        while (value >= 1024 && unitIndex < units.Length - 1)
-        {
-            value /= 1024;
-            unitIndex++;
-        }
-
-        return unitIndex == 0
-            ? $"{bytes} {units[unitIndex]}"
-            : $"{value:0.##} {units[unitIndex]}";
+        var options = new List<CH.ConsoleCommandOption>(ConsoleCommands);
+        options.AddRange(plugins.BuildCompletions());
+        options.AddRange(adapters.BuildCompletions());
+        options.AddRange(PendingUpdateCommand.BuildCompletions(UpdateTarget.Host, "update"));
+        options.Add(new CH.ConsoleCommandOption("api token", "生成新的 API 密钥"));
+        return options;
     }
 }

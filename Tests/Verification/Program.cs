@@ -12,6 +12,7 @@ using ShiroBot.Adapters;
 using ShiroBot.Adapters.Compatibility;
 using ShiroBot.Components.Updates;
 using ShiroBot.Configuration;
+using ShiroBot.Configuration.Schema;
 using ShiroBot.ExternalConfigModelProbe;
 using ShiroBot.ExternalConfigPluginProbe;
 using ShiroBot.Hosting.Context;
@@ -407,7 +408,7 @@ Console.WriteLine("Plugin ID directory discovery verification passed.");
     {
         File.WriteAllText(pluginTomlPath,
             "name = \"a,b#c\"\n[network]\nport = 7021\nvalues = [1, 2]\n[[targets]]\nid = \"first\"\n");
-        var config = HostHttpServer.LoadTomlObject(pluginTomlPath);
+        var config = ComponentConfigFile.Read(pluginTomlPath);
         if (config["name"] is not "a,b#c" ||
             config["network"] is not Dictionary<string, object?> network ||
             network["port"] is not 7021L ||
@@ -418,9 +419,9 @@ Console.WriteLine("Plugin ID directory discovery verification passed.");
                 "Plugin config TOML model did not preserve nested tables, arrays, or string values.");
 
         using var patch = JsonDocument.Parse("{\"network\":{\"port\":8080,\"enabled\":true}}");
-        HostHttpServer.ApplyComponentConfigPatch(
+        ComponentConfigFile.ApplyPatch(
             new ConfigManager(pluginTomlPath), pluginTomlPath, patch.RootElement, []);
-        var updated = HostHttpServer.LoadTomlObject(pluginTomlPath);
+        var updated = ComponentConfigFile.Read(pluginTomlPath);
         if (updated["network"] is not Dictionary<string, object?> updatedNetwork ||
             updatedNetwork["port"] is not 8080L || updatedNetwork["enabled"] is not true)
             throw new InvalidOperationException("Plugin config API patch did not update nested TOML values.");
@@ -468,10 +469,10 @@ Console.WriteLine("Plugin config nested patch verification passed.");
 {
     var assembly = typeof(ProbePlugin).Assembly;
     var before = Settings.Constructions;
-    var metadataSchema = ReadConfigSchema(HostHttpServer.GetComponentConfigSchema(assembly.Location));
+    var metadataSchema = ReadConfigSchema(ComponentConfigSchemaReader.Read(assembly.Location));
     if (Settings.Constructions != before)
         throw new InvalidOperationException("External config metadata inspection executed a constructor.");
-    var loadedSchema = ReadConfigSchema(HostHttpServer.GetComponentConfigSchema(assembly));
+    var loadedSchema = ReadConfigSchema(ComponentConfigSchemaReader.Read(assembly));
     if (new[] { metadataSchema, loadedSchema }.Any(schema =>
             schema.Count != 2 || schema["cookie"].GetProperty("label").GetString() != "登录凭据" ||
             schema["cookie"].GetProperty("description").GetString() != "完整 Cookie，留空禁用。" ||
@@ -490,7 +491,7 @@ Console.WriteLine("Plugin config nested patch verification passed.");
 {
     var verificationAssembly = typeof(VerificationComponentConfig).Assembly;
     var constructionsBefore = VerificationComponentConfig.Constructions;
-    var fileSchema = ReadConfigSchema(HostHttpServer.GetComponentConfigSchema(verificationAssembly.Location));
+    var fileSchema = ReadConfigSchema(ComponentConfigSchemaReader.Read(verificationAssembly.Location));
     if (fileSchema.ContainsKey("internal_value") || fileSchema.ContainsKey("private_value") ||
         fileSchema.ContainsKey("computed_value") || fileSchema.ContainsKey("static_value") ||
         fileSchema.ContainsKey("private_setter"))
@@ -511,7 +512,7 @@ Console.WriteLine("Plugin config nested patch verification passed.");
         throw new InvalidOperationException("Metadata-only config schema did not use explicit or CLR defaults.");
 
     var loadedSchemaItems =
-        HostHttpServer.GetComponentConfigSchema(verificationAssembly.Location, verificationAssembly);
+        ComponentConfigSchemaReader.Read(verificationAssembly.Location, verificationAssembly);
     var loadedSchema = ReadConfigSchema(loadedSchemaItems);
     if (VerificationComponentConfig.Constructions == constructionsBefore ||
         loadedSchema["retry_count"].GetProperty("default_value").GetInt64() != 3 ||
@@ -528,7 +529,7 @@ Console.WriteLine("Plugin config nested patch verification passed.");
         throw new InvalidOperationException("Config field visibility condition was not exposed in the schema.");
 
     // Uses in-memory metadata, so the schema also works in single-file publishes where Location is empty.
-    var coreSchema = ReadConfigSchema(HostHttpServer.GetComponentConfigSchema(typeof(CoreConfig).Assembly));
+    var coreSchema = ReadConfigSchema(ComponentConfigSchemaReader.Read(typeof(CoreConfig).Assembly));
     if (!coreSchema.ContainsKey("protocols") || !coreSchema.ContainsKey("owner_list") ||
         coreSchema["avalonia_theme"].GetProperty("default_value").GetString() != "Auto")
         throw new InvalidOperationException("Core config schema could not be read from the loaded host assembly.");
@@ -543,11 +544,11 @@ Console.WriteLine("Plugin config nested patch verification passed.");
         var componentManager = new ConfigManager(componentTomlPath);
         using (var validPatch = JsonDocument.Parse("{\"retry_count\":5,\"mode\":\"fast\",\"extra\":\"kept\"}"))
         {
-            HostHttpServer.ApplyComponentConfigPatch(componentManager, componentTomlPath, validPatch.RootElement,
+            ComponentConfigFile.ApplyPatch(componentManager, componentTomlPath, validPatch.RootElement,
                 loadedSchemaItems);
         }
 
-        var patched = HostHttpServer.LoadTomlObject(componentTomlPath);
+        var patched = ComponentConfigFile.Read(componentTomlPath);
         if (patched["retry_count"] is not 5L || patched["mode"] is not "fast" || patched["extra"] is not "kept")
             throw new InvalidOperationException("Valid component config patch was not saved.");
 
@@ -558,7 +559,7 @@ Console.WriteLine("Plugin config nested patch verification passed.");
                  })
         {
             using var invalidPatch = JsonDocument.Parse(invalid);
-            AssertThrows<InvalidOperationException>(() => HostHttpServer.ApplyComponentConfigPatch(
+            AssertThrows<InvalidOperationException>(() => ComponentConfigFile.ApplyPatch(
                 // The callback completes before its enclosing resource is disposed; timeout cleanup is deferred until it completes.
                 // ReSharper disable once AccessToDisposedClosure
                 componentManager, componentTomlPath, invalidPatch.RootElement, loadedSchemaItems));
@@ -634,13 +635,13 @@ Console.WriteLine("Plugin config nested patch verification passed.");
         void Patch(string json)
         {
             using var document = JsonDocument.Parse(json);
-            HostHttpServer.ApplyComponentConfigPatch(nestedManager, nestedToml, document.RootElement,
+            ComponentConfigFile.ApplyPatch(nestedManager, nestedToml, document.RootElement,
                 loadedSchemaItems);
         }
 
         string CurrentConfigJson()
         {
-            return JsonSerializer.Serialize(HostHttpServer.LoadTomlObject(nestedToml));
+            return JsonSerializer.Serialize(ComponentConfigFile.Read(nestedToml));
         }
 
         Patch(CurrentConfigJson());
@@ -655,7 +656,7 @@ Console.WriteLine("Plugin config nested patch verification passed.");
         var twoProviders = File.ReadAllText(nestedToml);
         if (twoProviders.Split("[[providers]]").Length != 3 || !twoProviders.Contains("# Labels follow") ||
             !twoProviders.Contains("# Where to connect") ||
-            HostHttpServer.LoadTomlObject(nestedToml)["providers"] is not object?[] { Length: 2 })
+            ComponentConfigFile.Read(nestedToml)["providers"] is not object?[] { Length: 2 })
             throw new InvalidOperationException(
                 "Appending to a list of tables did not rewrite [[providers]] in place.");
 
@@ -670,7 +671,7 @@ Console.WriteLine("Plugin config nested patch verification passed.");
             throw new InvalidOperationException("Clearing a list of tables did not remove its [[providers]] blocks.");
 
         Patch("""{"labels":{"y":"2"}}""");
-        if (HostHttpServer.LoadTomlObject(nestedToml)["labels"] is not Dictionary<string, object?> labels ||
+        if (ComponentConfigFile.Read(nestedToml)["labels"] is not Dictionary<string, object?> labels ||
             labels.ContainsKey("x") || labels["y"] is not "2")
             throw new InvalidOperationException("Replacing a free-form table kept removed keys.");
 
@@ -678,6 +679,7 @@ Console.WriteLine("Plugin config nested patch verification passed.");
         foreach (var invalid in new[]
                  {
                      """{"network":"oops"}""", """{"network":{"port":"2"}}""", """{"providers":["one"]}""",
+                     """{"providers":[{"name":"x","weight":"invalid"}]}""",
                      """{"retry_count":{"value":1}}""", """{"providers":[{"name":"x"}],"retry_count":99}"""
                  })
         {
@@ -1320,10 +1322,10 @@ if (Environment.GetEnvironmentVariable("SHIROBOT_QQ_ADAPTER_PROBE") is { Length:
             throw new InvalidOperationException(
                 "Plugin ID lookup failed when a config-only ID directory exists beside a renamed root DLL.");
 
-        var detail = HostHttpServer.FindPluginListItem(pluginManager, "sharedcontractpluginprobe");
+        var detail = PluginCatalog.FindPluginListItem(pluginManager, "sharedcontractpluginprobe");
         if (detail is null || detail.Id != "SharedContractPluginProbe" ||
             detail.Name != "Shared contract plugin probe" || detail.Version != "0.9.2" || detail.Enable ||
-            HostHttpServer.FindPluginListItem(pluginManager, "missing-plugin") is not null)
+            PluginCatalog.FindPluginListItem(pluginManager, "missing-plugin") is not null)
             throw new InvalidOperationException(
                 "Plugin detail lookup did not return installed plugin metadata or reject a missing plugin.");
         var packageRoot = Path.Combine(Path.GetDirectoryName(pluginRoot)!, "package");
@@ -2830,11 +2832,11 @@ try
         throw new InvalidOperationException("Event route descriptors are wrong.");
     Console.WriteLine("Plugin listener descriptor verification passed.");
 
-    if (HostHttpServer.ValidateToml("# kept\nname = \"bot\"\n[api]\nkey = 1\n") is not null ||
-        HostHttpServer.ValidateToml("") is not null ||
-        HostHttpServer.ValidateToml("name = ") is null ||
-        HostHttpServer.ValidateToml("a = 1\na = 2\n") is null ||
-        HostHttpServer.GetRawConfigRevision("a = 1") == HostHttpServer.GetRawConfigRevision("a = 2"))
+    if (ComponentConfigFile.ValidateToml("# kept\nname = \"bot\"\n[api]\nkey = 1\n") is not null ||
+        ComponentConfigFile.ValidateToml("") is not null ||
+        ComponentConfigFile.ValidateToml("name = ") is null ||
+        ComponentConfigFile.ValidateToml("a = 1\na = 2\n") is null ||
+        ComponentConfigFile.GetRevision("a = 1") == ComponentConfigFile.GetRevision("a = 2"))
         throw new InvalidOperationException("Raw config.toml validation accepted invalid TOML or rejected valid TOML.");
     Console.WriteLine("Raw config.toml validation verification passed.");
 
@@ -2899,15 +2901,14 @@ try
     if (publicUrlsConfig.Api.PublicBaseUrl.Length != 2 ||
         publicUrlsConfig.Api.GetPrimaryBaseUrl() != "https://primary.example.com")
         throw new InvalidOperationException("Multiple public URLs did not round-trip or select their primary address.");
-    var authorize = typeof(HostHttpServer).GetMethod("IsAuthorized", BindingFlags.Static | BindingFlags.NonPublic)!;
     var anonymous = new DefaultHttpContext();
-    if ((bool)authorize.Invoke(null, [anonymous, publicUrlsConfig.Api])!)
+    if (ApiAuthentication.IsAuthorized(anonymous, publicUrlsConfig.Api))
         throw new InvalidOperationException("Anonymous API access must always be denied.");
     anonymous.Request.Headers.Authorization = "Bearer test-token";
-    if (!(bool)authorize.Invoke(null, [anonymous, publicUrlsConfig.Api])!)
+    if (!ApiAuthentication.IsAuthorized(anonymous, publicUrlsConfig.Api))
         throw new InvalidOperationException("Flattened API token was not accepted.");
     publicUrlsConfig.Api.Token = "";
-    if ((bool)authorize.Invoke(null, [anonymous, publicUrlsConfig.Api])!)
+    if (ApiAuthentication.IsAuthorized(anonymous, publicUrlsConfig.Api))
         throw new InvalidOperationException("An empty configured token must never disable authentication.");
     publicUrlsConfig.Api.PublicBaseUrl = [];
     publicUrlsConfig.Api.ListenUrls = ["http://127.0.0.1:8001"];
@@ -2976,7 +2977,7 @@ finally
 
 return;
 
-static Dictionary<string, JsonElement> ReadConfigSchema(object[] schema)
+static Dictionary<string, JsonElement> ReadConfigSchema(ConfigSchemaItem[] schema)
 {
     return JsonSerializer.SerializeToElement(schema).EnumerateArray()
         .ToDictionary(item => item.GetProperty("key").GetString()!, item => item, StringComparer.Ordinal);

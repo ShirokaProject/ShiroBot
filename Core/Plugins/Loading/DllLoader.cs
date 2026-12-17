@@ -56,12 +56,15 @@ public class DllLoader<T>
     /// </summary>
     public AssemblyLoadContext? Alc => _alc;
 
+    internal string? LoadedAssemblyPath { get; private set; }
+
     public T Load(string dllPath, string? typeFullName = null)
     {
         if (_shared is not null) ContractReferencePreflight.Validate(dllPath, _shared);
         // The runtime can reuse a mapped image at the same path while an older ALC is alive.
         // Each plugin load needs a distinct binary path, including its private dependencies.
         if (_shadowCopy) dllPath = CreateReloadShadow(Path.GetFullPath(dllPath));
+        LoadedAssemblyPath = Path.GetFullPath(dllPath);
         _alc = new PluginAssemblyLoadContext(dllPath, _collectible, _shared, _dependencyLayout);
         _alcWeakReference = new WeakReference(_alc);
 

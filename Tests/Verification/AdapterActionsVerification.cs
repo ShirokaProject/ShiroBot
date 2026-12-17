@@ -1,5 +1,4 @@
 using System.Runtime.CompilerServices;
-using System.Reflection;
 using ShiroBot.Adapters;
 using ShiroBot.Components.Reloading;
 using ShiroBot.Components.Updates;
@@ -43,12 +42,11 @@ internal static class AdapterActionsVerification
             await adapters.LoadInstanceAsync(instance);
             var actions = await adapters.GetActionsAsync("a");
             if (actions.Count != 1 || actions[0].Id != "ping") throw new Exception("Adapter actions were not filtered.");
-            var commands = new HostCommandHandler(null!, null!, null!, null!, null!, adapters, null!,
-                new AdapterPackageManager(root), runtime, null!);
-            var completionMethod = typeof(HostCommandHandler).GetMethod("BuildAdapterCompletions",
-                BindingFlags.Instance | BindingFlags.NonPublic)!;
-            ConsoleOutput.ConsoleCommandOption[] Completions() =>
-                ((IEnumerable<ConsoleOutput.ConsoleCommandOption>)completionMethod.Invoke(commands, null)!).ToArray();
+            var packages = new AdapterPackageManager(root);
+            var plugins = new PluginManager(context, shared, models, runtime, logs);
+            var commands = new AdapterCommands(adapters, packages, new ComponentReloadCoordinator(adapters),
+                runtime, new CommandMarkets(plugins, packages));
+            ConsoleOutput.ConsoleCommandOption[] Completions() => [.. commands.BuildCompletions()];
             var completions = Completions();
             foreach (var name in new[] { "adapter actions", "adapter action", "adapter actions a", "adapter action a", "adapter action a ping" })
                 if (!completions.Any(option => option.Name == name))

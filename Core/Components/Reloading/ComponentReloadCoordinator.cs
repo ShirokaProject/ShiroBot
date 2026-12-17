@@ -16,9 +16,9 @@ internal sealed class ComponentReloadCoordinator(AdapterManager adapterManager)
     }
 
     /// <summary>Reloads the instances of a watched adapter DLL only when the file really changed.</summary>
-    public Task<bool> ReloadChangedAdapterAsync(string assemblyPath)
+    public Task<bool> ReloadChangedAdapterAsync(string assemblyPath, CancellationToken token = default)
     {
-        return ExecuteAdapterMutationAsync(() => adapterManager.ReloadChangedAsync(assemblyPath));
+        return ExecuteAdapterMutationAsync(() => adapterManager.ReloadChangedAsync(assemblyPath, token), token);
     }
 
     public Task ReloadAdapterByIdAsync(string id)
@@ -35,9 +35,9 @@ internal sealed class ComponentReloadCoordinator(AdapterManager adapterManager)
         });
     }
 
-    public async Task<T> ExecuteAdapterMutationAsync<T>(Func<Task<T>> mutation)
+    public async Task<T> ExecuteAdapterMutationAsync<T>(Func<Task<T>> mutation, CancellationToken token = default)
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
+        await _gate.WaitAsync(token).ConfigureAwait(false);
         try
         {
             return await mutation().ConfigureAwait(false);

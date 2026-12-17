@@ -22,7 +22,7 @@ internal sealed class HostRuntimeState(DateTimeOffset startedAt)
     private RuntimeEvent? _latestError;
     private long _messageCount;
 
-    private DateTimeOffset StartedAt { get; } = startedAt;
+    internal DateTimeOffset StartedAt { get; } = startedAt;
     private string BotVersion { get; } = GetBotVersion();
     private int PluginsCount { get; set; }
     private int ModelsCount { get; set; }

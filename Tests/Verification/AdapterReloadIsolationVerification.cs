@@ -61,7 +61,7 @@ internal static class AdapterReloadIsolationVerification
         var second = new InstalledAdapterInstance("b", "lifecycle-probe", path, configPath, true, "Second");
         try
         {
-            await plugins.LoadPluginsAsync([pluginPath], dispatcher, new PluginRouteConfig
+            await plugins.LoadPluginBatchAsync([pluginPath], dispatcher, new PluginRouteConfig
             {
                 Default = new PluginRouteRuleConfig { Mode = "blacklist" }
             });

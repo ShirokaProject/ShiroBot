@@ -253,6 +253,16 @@ internal static class PluginUpdateService
                ?? FindDisabledPluginFile(pluginManager, id);
     }
 
+    internal static void RestoreDisabledPluginFile(PluginManager pluginManager, string id)
+    {
+        var disabledPath = FindDisabledPluginFile(pluginManager, id);
+        if (disabledPath is null) return;
+
+        var enabledPath = disabledPath[..^DisabledPluginSuffix.Length];
+        pluginManager.SuppressWatcherPath(enabledPath);
+        File.Move(disabledPath, enabledPath, true);
+    }
+
     internal static bool IsDisabledPath(string path)
     {
         return path.EndsWith(DisabledPluginSuffix, StringComparison.OrdinalIgnoreCase);

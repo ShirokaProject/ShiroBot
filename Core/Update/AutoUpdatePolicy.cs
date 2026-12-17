@@ -21,7 +21,7 @@ internal static class AutoUpdatePolicy
         return TryGetMajor(current, out var from) && TryGetMajor(latest, out var to) && to > from;
     }
 
-    internal static bool TryGetMajor(string version, out int major)
+    private static bool TryGetMajor(string version, out int major)
     {
         major = 0;
         var text = version.Trim().TrimStart('v', 'V');

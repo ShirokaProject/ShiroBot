@@ -24,9 +24,9 @@ internal static class LogSseVerification
         hub.Record("fixture", "info", "initial");
         var web = new WebHostContext(origin, false);
         var bot = new BotContext(null, [], [], web, hub);
-        var endpoints = new HostHttpServer.DiagnosticsEndpoints(bot, null!, hub);
+        var endpoints = new DiagnosticsEndpoints(bot, null!, hub);
         var config = new ApiHostConfig { Enable = true, EnableDashboard = false, ListenUrls = [origin], Token = "sse-test" };
-        await using var server = new HostHttpServer(Options.Create(config), [endpoints], web, endpoints);
+        await using var server = new HostHttpServer(Options.Create(config), [endpoints], web);
         await server.StartAsync(CancellationToken.None);
         using var client = new HttpClient { BaseAddress = new Uri(origin) };
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));

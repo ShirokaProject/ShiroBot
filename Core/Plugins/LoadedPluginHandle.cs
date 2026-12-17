@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using ShiroBot.Components.Reloading;
 using ShiroBot.Hosting.Context;
 using ShiroBot.Hosting.Logging;
 using ShiroBot.Plugins.Dashboard;
@@ -53,9 +54,8 @@ internal sealed class LoadedPluginHandle : IDashboardOwner
         // 其他插件的按名称调用和事件处理与宿主事件一样计入正在处理的调用，卸载时一并等待。
         context.AttachDispatchGuard(work => DispatchAsync<IBotPlugin>(_ => work()));
         AssemblyPath = assemblyPath;
-        var source = new FileInfo(assemblyPath);
-        SourceLength = source.Length;
-        SourceLastWriteTimeUtc = source.LastWriteTimeUtc;
+        var shadowPath = loader.LoadedAssemblyPath ?? assemblyPath;
+        SourceHash = new Lazy<byte[]>(() => FileChangeQueue.Fingerprint(shadowPath));
         _logHub = logHub;
 
         if (plugin is IConfigurableComponent configurable && context.Config is { ConfigPath.Length: > 0 })
@@ -119,9 +119,7 @@ internal sealed class LoadedPluginHandle : IDashboardOwner
     public int Priority => _priorityOverride?.Invoke() ?? DeclaredPriority;
 
     public string AssemblyPath { get; }
-
-    public long SourceLength { get; }
-    public DateTime SourceLastWriteTimeUtc { get; }
+    internal Lazy<byte[]> SourceHash { get; }
 
     /// <summary>The plugin's loaded assembly, or null once unloading has started.</summary>
     public Assembly? PluginAssembly

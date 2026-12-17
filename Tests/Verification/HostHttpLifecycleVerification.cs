@@ -1,20 +1,20 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
 using System.Net.Sockets;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using ShiroBot.Adapters;
-using ShiroBot.Components.Reloading;
 using ShiroBot.Configuration;
+using ShiroBot.Hosting;
 using ShiroBot.Hosting.Context;
-using ShiroBot.Hosting.Events;
-using ShiroBot.Hosting.Http;
+using ShiroBot.Hosting.Files;
+using ShiroBot.Hosting.Startup;
 using ShiroBot.Hosting.Logging;
 using ShiroBot.Hosting.Runtime;
-using ShiroBot.Packages;
 using ShiroBot.Plugins;
-using ShiroBot.Plugins.Loading;
 
 namespace ShiroBot.Verification;
 
@@ -48,6 +48,46 @@ internal static class HostHttpLifecycleVerification
         }
     }
 
+    private static async Task VerifyPluginConfigAsync(HttpClient client, string pluginRoot)
+    {
+        const string id = "SharedContractPluginProbe";
+        const string url = "/api/v1/plugins/" + id + "/config";
+        var directory = Directory.CreateDirectory(Path.Combine(pluginRoot, id)).FullName;
+        File.Copy(typeof(SharedContractPluginProbe.SharedContractPluginProbe).Assembly.Location,
+            Path.Combine(directory, id + ".dll"));
+        var path = Path.Combine(directory, "config.toml");
+        const string original = "port = 123 # keep this comment\n";
+        await File.WriteAllTextAsync(path, original);
+        var raw = await client.GetFromJsonAsync<JsonElement>(url + "/raw");
+
+        using var rejected = await client.PatchAsJsonAsync(url, new
+        {
+            config = new { port = 456 }, routes = new { priority = "invalid" }
+        });
+        if (rejected.StatusCode != HttpStatusCode.BadRequest || await File.ReadAllTextAsync(path) != original)
+            throw new Exception("Invalid route settings partially applied a component config patch.");
+
+        using var accepted = await client.PatchAsJsonAsync(url, new
+        {
+            config = new { port = 456 }, routes = new { priority = 7 }
+        });
+        accepted.EnsureSuccessStatusCode();
+        var result = await accepted.Content.ReadFromJsonAsync<JsonElement>();
+        if (result.GetProperty("config_apply_status").GetString() != "pending_start" ||
+            result.GetProperty("routes").GetProperty("priority").GetInt32() != 7 ||
+            result.GetProperty("routes").GetProperty("declared_priority").GetInt32() != 5 ||
+            result.GetProperty("config").GetProperty("port").GetInt32() != 456 ||
+            await File.ReadAllTextAsync(path) != original.Replace("123", "456"))
+            throw new Exception("An unloaded plugin lost its config, route priority or TOML comment.");
+
+        using var stale = await client.PutAsJsonAsync(url + "/raw", new
+        {
+            content = original, revision = raw.GetProperty("revision").GetString()
+        });
+        if (stale.StatusCode != HttpStatusCode.Conflict || await File.ReadAllTextAsync(path) == original)
+            throw new Exception("A stale raw editor overwrote a newer structured config patch.");
+    }
+
     public static async Task RunAsync()
     {
         var root = Path.Combine(Path.GetTempPath(), "shiro-http-lifecycle-" + Guid.NewGuid().ToString("N"));
@@ -63,38 +103,28 @@ internal static class HostHttpLifecycleVerification
         var path = Path.Combine(root, "config.toml");
         var manager = new ConfigManager(path);
         manager.SaveConfig(path, config);
-        var web = new WebHostContext(origin, true);
-        var bot = new BotContext(null, [], [], web);
         using var logs = new HostLogHub();
-        var runtime = new HostRuntimeState(DateTimeOffset.UtcNow);
-        var shared = new SharedAssemblyResolver();
-        var models = new ModelPackageRegistry(shared);
-        var dispatcher = new HostEventDispatcher(new Lock(), bot.ReplySubscriptions, runtime, logs);
-        var plugins = new PluginManager(bot, shared, models, runtime, logs)
-            { PluginRootPath = Path.Combine(root, "plugins") };
-        var adapters = new AdapterManager(Path.Combine(root, "adapters"), shared, models, bot,
-            new AdapterEventBridge(dispatcher), runtime, logs);
-        var services = new ServiceCollection();
-        services.AddSingleton(Options.Create(config.Api));
-        services.AddSingleton(manager);
-        services.AddSingleton(plugins);
-        services.AddSingleton(dispatcher);
-        services.AddSingleton(config.PluginRoutes);
+        var settings = new HostConfiguration(root, manager, config);
+        using var files = new TemporaryFileManager(settings.CacheDirectory);
+        var services = new ServiceCollection().AddShiroBot(settings, new HostPowerControl(() => { }), logs, files);
+        // This fixture turns on HTTP after the disabled bind test and needs a working route registry.
+        var web = new WebHostContext(origin, true);
         services.AddSingleton(web);
-        services.AddSingleton(runtime);
-        services.AddSingleton(logs);
-        services.AddSingleton(bot);
-        services.AddSingleton(models);
-        services.AddSingleton(adapters);
-        services.AddSingleton(new ComponentReloadCoordinator(adapters));
-        services.AddSingleton(new AdapterPackageManager(Path.Combine(root, "adapters"), path));
-        services.AddSingleton(new HostPowerControl(() => { }));
-        services.AddHostHttpServer();
+        PluginManager? plugins = null;
+        AdapterManager? adapters = null;
         try
         {
             await using (var provider = services.BuildServiceProvider(new ServiceProviderOptions
                              { ValidateOnBuild = true, ValidateScopes = true }))
             {
+                plugins = provider.GetRequiredService<PluginManager>();
+                plugins.PluginRootPath = Path.Combine(root, "plugins");
+                adapters = provider.GetRequiredService<AdapterManager>();
+                var bot = provider.GetRequiredService<BotContext>();
+                if (!ReferenceEquals(provider.GetRequiredService<IOptions<ApiHostConfig>>().Value, config.Api) ||
+                    !ReferenceEquals(bot.TemporaryFiles, files) || !ReferenceEquals(bot.WebHost, web))
+                    throw new Exception("HTTP host did not use the live process configuration and services.");
+
                 var server = provider.GetRequiredService<IHostedService>();
                 try
                 {
@@ -135,6 +165,7 @@ internal static class HostHttpLifecycleVerification
                     using var authenticated = await client.GetAsync("/api/v1/auth");
                     authenticated.EnsureSuccessStatusCode();
                     await AssertUnhandledErrorsAreReportedAsync(web, client);
+                    await VerifyPluginConfigAsync(client, plugins.PluginRootPath);
                     using (new CoreConfigWatcher(path, config, bot))
                     {
                         var updated = await manager.LoadCoreConfig();
@@ -173,8 +204,8 @@ internal static class HostHttpLifecycleVerification
         }
         finally
         {
-            plugins.BeginShutdown();
-            await adapters.StopForShutdownAsync();
+            if (plugins is not null) await plugins.BeginShutdownAsync();
+            if (adapters is not null) await adapters.StopForShutdownAsync();
             Directory.Delete(root, true);
         }
 

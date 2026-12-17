@@ -43,11 +43,26 @@ internal static class PluginPriorityVerification
         var declared =
             plugins.TryProbePluginInfoFile(
                 typeof(SharedContractPluginProbe.SharedContractPluginProbe).Assembly.Location);
-        var legacy = plugins.TryProbePluginInfoFile(EmitPluginWithoutPriority(root));
+        var path = EmitPluginWithoutPriority(root);
+        var legacy = plugins.TryProbePluginInfoFile(path);
         if (declared?.Priority != 5 || legacy?.Priority != BotPluginAttribute.DefaultPriority)
             throw new InvalidOperationException(
                 $"Plugin priority probe read {declared?.Priority}/{legacy?.Priority}, expected 5/2.");
-        Console.WriteLine("Plugin priority attribute probe verification passed.");
+        if (legacy is not
+            {
+                TypeFullName: "LegacyPriorityProbe.Plugin", Id: "legacy-priority-probe", Name: "legacy-priority-probe",
+                Version: "1.0.0", Category: PluginCategory.Utility, IsPluginSingleFile: true,
+                SharedAssemblies: ["Model.A", "Model.B"], Dependencies: ["first", "second"]
+            })
+            throw new InvalidOperationException("Plugin metadata defaults, enum, boolean or dependency lists changed.");
+        if (AppDomain.CurrentDomain.GetAssemblies().Any(assembly => assembly.GetName().Name == "LegacyPriorityProbe"))
+            throw new InvalidOperationException("Metadata scanning loaded the plugin into the process.");
+
+        // A partially copied replacement must not reuse a successful cache entry or abort the scan.
+        File.WriteAllBytes(path, [0x4d, 0x5a]);
+        if (plugins.TryProbePluginInfoFile(path) is not null)
+            throw new InvalidOperationException("A truncated DLL was reported as a valid plugin.");
+        Console.WriteLine("Plugin metadata, priority defaults and assembly-free scanning verification passed.");
     }
 
     private static async Task VerifyConfigAsync(string root)
@@ -80,7 +95,13 @@ internal static class PluginPriorityVerification
         var attribute = typeof(BotPluginAttribute);
         type.SetCustomAttribute(new CustomAttributeBuilder(attribute.GetConstructor([typeof(string)])!,
             ["legacy-priority-probe"],
-            [attribute.GetProperty(nameof(BotPluginAttribute.Version))!], ["1.0.0"]));
+            [
+                attribute.GetProperty(nameof(BotPluginAttribute.Category))!,
+                attribute.GetProperty(nameof(BotPluginAttribute.IsPluginSingleFile))!,
+                attribute.GetProperty(nameof(BotPluginAttribute.SharedAssemblies))!,
+                attribute.GetProperty(nameof(BotPluginAttribute.Dependencies))!
+            ],
+            [PluginCategory.Utility, true, " Model.A ;model.a;;Model.B ", "first; second;FIRST"]));
         type.CreateType();
         var path = Path.Combine(root, "LegacyPriorityProbe.dll");
         assembly.Save(path);

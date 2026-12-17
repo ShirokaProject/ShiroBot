@@ -1,10 +1,8 @@
-using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using ShiroBot.Configuration;
 using ShiroBot.Hosting.Context;
 using ShiroBot.Hosting.Events;
-using ShiroBot.Hosting.Http;
 using ShiroBot.Hosting.Logging;
 using ShiroBot.Hosting.Runtime;
 using ShiroBot.Plugins;
@@ -90,9 +88,7 @@ internal static class MessagePrefixVerification
         var path = Path.Combine(root, "config.toml");
         var manager = new ConfigManager(path);
         manager.SaveConfig(path, new CoreConfig());
-        var schema =
-            typeof(HostHttpServer).GetMethod("GetCoreConfigSchema", BindingFlags.Static | BindingFlags.NonPublic)!
-                .Invoke(null, null);
+        var schema = CoreConfigService.GetSchema();
         var schemaJson =
             JsonSerializer.SerializeToElement(schema, SchemaJsonOptions);
         var routeFields = schemaJson.EnumerateArray()
@@ -120,7 +116,7 @@ internal static class MessagePrefixVerification
                 PatchCore(json);
                 throw new Exception("Invalid core prefix setting accepted");
             }
-            catch (TargetInvocationException error) when (error.InnerException is InvalidOperationException)
+            catch (InvalidOperationException)
             {
             }
 
@@ -129,6 +125,7 @@ internal static class MessagePrefixVerification
         }
 
         var routes = (await manager.LoadCoreConfig()).PluginRoutes;
+        var routeService = new PluginRouteService(manager, routes);
 
         Patch("{\"prefix_mode\":\"disabled\"}");
         var loaded = (await manager.LoadCoreConfig()).PluginRoutes;
@@ -152,7 +149,7 @@ internal static class MessagePrefixVerification
                 Patch(json);
                 throw new Exception("Invalid prefix mode accepted");
             }
-            catch (TargetInvocationException error) when (error.InnerException is InvalidOperationException)
+            catch (InvalidOperationException)
             {
             }
 
@@ -160,9 +157,7 @@ internal static class MessagePrefixVerification
                 throw new Exception("Invalid prefix patch partially changed config");
         }
 
-        var response =
-            typeof(HostHttpServer).GetMethod("CreatePluginRouteResponse", BindingFlags.Static | BindingFlags.NonPublic)!
-                .Invoke(null, [routes, "Example", 2]);
+        var response = routeService.Describe("Example", 2);
         var fields = JsonSerializer.SerializeToElement(response);
         if (fields.GetProperty("message_prefix").GetString() != "!" ||
             !fields.GetProperty("effective_require_prefix").GetBoolean())
@@ -184,7 +179,7 @@ internal static class MessagePrefixVerification
             Patch("{\"custom_prefix\":null,\"priority\":99}");
             throw new Exception("Null custom prefix accepted");
         }
-        catch (TargetInvocationException error) when (error.InnerException is InvalidOperationException)
+        catch (InvalidOperationException)
         {
         }
 
@@ -217,15 +212,13 @@ internal static class MessagePrefixVerification
         void Patch(string json, string pluginId = "Example")
         {
             using var document = JsonDocument.Parse(json);
-            typeof(HostHttpServer).GetMethod("ApplyPluginRoutePatch", BindingFlags.Static | BindingFlags.NonPublic)!
-                .Invoke(null, [manager, path, routes, pluginId, document.RootElement]);
+            routeService.Apply(pluginId, PluginRouteService.Parse(document.RootElement));
         }
 
         void PatchCore(string json)
         {
             using var document = JsonDocument.Parse(json);
-            typeof(HostHttpServer).GetMethod("ApplyConfigPatch", BindingFlags.Static | BindingFlags.NonPublic)!
-                .Invoke(null, [document.RootElement, new ApiHostConfig { Token = "fixture" }, manager, path]);
+            new CoreConfigService(manager).ApplyPatch(document.RootElement, new ApiHostConfig { Token = "fixture" });
         }
     }
 
