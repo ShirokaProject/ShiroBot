@@ -7,6 +7,11 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 
+# Roslyn analyzer/generator packages define the minimum supported compiler version (matching
+# global.json's .NET SDK), so bumping them to a newer Roslyn release breaks older SDKs with CS9057.
+PINNED_PACKAGES = {"Microsoft.CodeAnalysis.CSharp"}
+
+
 def latest_stable(package):
     url = f"https://api.nuget.org/v3-flatcontainer/{package.lower()}/index.json"
     with urllib.request.urlopen(url, timeout=60) as response:
@@ -20,7 +25,11 @@ def latest_stable(package):
 def main():
     path = Path(__file__).resolve().parents[2] / "Directory.Packages.props"
     source = path.read_text()
-    packages = [node.attrib["Include"] for node in ET.fromstring(source).iter("PackageVersion")]
+    current = {node.attrib["Include"]: node.attrib["Version"] for node in ET.fromstring(source).iter("PackageVersion")}
+    for package in PINNED_PACKAGES:
+        if package in current:
+            print(f"{package}: {current[package]} (pinned compiler floor, kept)", flush=True)
+    packages = [package for package in current if package not in PINNED_PACKAGES]
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         resolved = dict(pool.map(latest_stable, packages))
     for package, version in resolved.items():

@@ -575,7 +575,7 @@ internal sealed partial class AdapterManager(
         try
         {
             TraceLoad("DLL activation");
-            adapter = loader.Load(loadAssemblyPath);
+            adapter = loader.Load(loadAssemblyPath, probeInfo.TypeFullName);
             var metadata = adapter.GetType().GetCustomAttribute<BotAdapterAttribute>(false)
                            ?? throw new InvalidOperationException($"Adapter 未声明 {nameof(BotAdapterAttribute)}。");
             lock (_sync)

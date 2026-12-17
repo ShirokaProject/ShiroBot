@@ -67,20 +67,14 @@ public class DllLoader<T>
 
         var assembly = _alc.LoadFromAssemblyPath(dllPath);
 
-        var candidateTypes = GetLoadableTypes(assembly)
-            .Where(t =>
-                typeof(T).IsAssignableFrom(t) &&
-                t is { IsAbstract: false, IsInterface: false })
-            .ToList();
-
-        if (candidateTypes.Count == 0)
-            throw new Exception($"No {typeof(T).Name} found in DLL");
-
+        // The metadata probe already identified the entry point. GetTypes would also
+        // materialize every type in the component's bundled dependencies for this ALC.
+        static bool IsEntry(Type t) => !t.IsAbstract && !t.IsInterface && typeof(T).IsAssignableFrom(t);
         var primaryType = string.IsNullOrWhiteSpace(typeFullName)
-            ? candidateTypes.First()
-            : candidateTypes.FirstOrDefault(type =>
-                  string.Equals(type.FullName, typeFullName, StringComparison.Ordinal))
-              ?? throw new InvalidOperationException($"Type {typeFullName} not found in DLL");
+            ? GetLoadableTypes(assembly).FirstOrDefault(IsEntry)
+            : assembly.GetType(typeFullName, throwOnError: false, ignoreCase: false);
+        if (primaryType is null || primaryType.Assembly != assembly || !IsEntry(primaryType))
+            throw new InvalidOperationException($"Type {typeFullName ?? typeof(T).Name} not found in DLL");
 
         return Activator.CreateInstance(primaryType) as T
                ?? throw new InvalidOperationException("Failed to create dllInstance");

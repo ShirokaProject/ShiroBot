@@ -72,6 +72,13 @@ internal static class PluginDashboardVerification
                 "Render must receive page state and serialize components.");
             var children = rendered.Value!.View["children"]!.AsArray();
             var collectionId = children[0]!["id"]!.GetValue<string>();
+            var tableId = children[1]!["id"]!.GetValue<string>();
+            Check(children[1]!["batch_actions"]!.AsArray().Count == 1, "Table batch actions must serialize.");
+            var batched = await PluginDashboard.EventAsync(handle, "library", state,
+                new PluginPageEvent("batch", tableId, "bulk-enable", Items: ["m2", "m1", "missing"]), CancellationToken.None);
+            Check(
+                batched is { Status: PluginPageStatus.Done, Value.Result.Ok: true } &&
+                plugin.Batched is ["m1", "m2"], "Batch action failed or lost row ordering.");
             var removed = await PluginDashboard.EventAsync(handle, "library", state,
                 new PluginPageEvent("action", collectionId, "delete", "m1"), CancellationToken.None);
             Check(
@@ -81,11 +88,15 @@ internal static class PluginDashboardVerification
                      {
                          new PluginPageEvent("action", collectionId, "format-disk", "m1"),
                          new("action", collectionId, "delete", "missing"),
-                         new("action", collectionId, "delete", "protected"), new("click", "missing")
+                         new("action", collectionId, "delete", "protected"),
+                         new("batch", tableId, "unknown", Items: ["m1"]),
+                         new("batch", tableId, "bulk-enable", Items: []),
+                         new("batch", tableId, "bulk-enable", Items: ["missing"]),
+                         new("click", "missing")
                      })
                 Check(
                     (await PluginDashboard.EventAsync(handle, "library", state, e, CancellationToken.None)).Status ==
-                    PluginPageStatus.Stale && plugin.DeleteCalls == 1, "Stale actions reached plugin.");
+                    PluginPageStatus.Stale && plugin.DeleteCalls == 1 && plugin.BatchCalls == 1, "Stale actions reached plugin.");
             var invalid = await PluginDashboard.EventAsync(handle, "library", state,
                 new PluginPageEvent("submit", "edit",
                     Values: new JsonObject { ["name"] = "", ["count"] = 1.5, ["choice"] = "unknown" }),
@@ -192,6 +203,8 @@ internal static class PluginDashboardVerification
         public DashboardContext? LastContext { get; private set; }
         public string? Deleted { get; private set; }
         public int DeleteCalls { get; private set; }
+        public string[]? Batched { get; private set; }
+        public int BatchCalls { get; private set; }
         public int SubmitCalls { get; private set; }
         public JsonObject? Submitted { get; private set; }
         public DashboardUploadFile? LastUpload { get; private set; }
@@ -215,6 +228,14 @@ internal static class PluginDashboardVerification
                         Deleted = id;
                         return Task.FromResult(DashboardResult.Done("已删除"));
                     }, when: id => id == "m1"),
+                Ui.Table(["m1", "m2"], id => id)
+                    .Column("名称", id => id)
+                    .BatchAction("bulk-enable", "批量启用", (ids, _, _) =>
+                    {
+                        BatchCalls++;
+                        Batched = [.. ids];
+                        return Task.FromResult(DashboardResult.Done("已批量启用"));
+                    }),
                 Ui.Upload("import", "上传图片", (file, _, _) =>
                 {
                     UploadCalls++;

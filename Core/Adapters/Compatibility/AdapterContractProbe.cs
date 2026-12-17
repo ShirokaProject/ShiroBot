@@ -49,6 +49,8 @@ internal static class AdapterContractProbe
                     throw new InvalidOperationException("程序集包含多个 BotAdapter 入口。");
                 result = new AdapterProbeInfo(
                     adapter.Id,
+                    type.IsNested ? null : type.Namespace.IsNil ? reader.GetString(type.Name)
+                        : $"{reader.GetString(type.Namespace)}.{reader.GetString(type.Name)}",
                     adapter.SharedAssemblies,
                     adapter.Name,
                     adapter.Version,
@@ -174,6 +176,7 @@ internal static class AdapterContractProbe
 
     internal sealed record AdapterProbeInfo(
         string Id,
+        string? TypeFullName,
         IReadOnlyList<string> SharedAssemblies,
         string? Name,
         string? Version,

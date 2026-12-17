@@ -124,6 +124,13 @@ internal sealed class UiTreeWriter
                     ["danger"] = action.Danger
                 })
             ]),
+            ["batch_actions"] = new JsonArray([
+                .. collection.BatchActions.Select<UiActionInfo, JsonNode>(action => new JsonObject
+                {
+                    ["id"] = action.Id, ["label"] = action.Label, ["confirm"] = action.Confirm,
+                    ["danger"] = action.Danger
+                })
+            ]),
             ["rows"] = new JsonArray([
                 .. rows.Select<UiRow, JsonNode>(row => new JsonObject
                 {

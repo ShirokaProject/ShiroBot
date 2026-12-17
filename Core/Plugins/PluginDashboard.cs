@@ -35,13 +35,14 @@ internal sealed record PluginPageEventResponse(
     IReadOnlyDictionary<string, string> State,
     JsonObject? View);
 
-/// <summary>Dashboard 发来的事件：click 按钮、submit 表单、action 数据组件里条目的操作。</summary>
+/// <summary>Dashboard 发来的事件：click 按钮、submit 表单、action 单条操作、batch 批量操作。</summary>
 internal sealed record PluginPageEvent(
     string Kind,
     string Element,
     string? Action = null,
     string? Item = null,
-    JsonObject? Values = null);
+    JsonObject? Values = null,
+    IReadOnlyList<string>? Items = null);
 
 /// <summary>
 ///     插件页面的渲染和事件。渲染、数据组件的行和处理函数都在插件内执行；事件到来时用同样的状态重新渲染，
@@ -99,6 +100,9 @@ internal static partial class PluginDashboard
                     break;
                 case ("action", UiCollection collection) when pageEvent is { Action: { } action, Item: { } item }:
                     handler = collection.Invoke(action, item, e, cancellationToken);
+                    break;
+                case ("batch", UiCollection collection) when pageEvent is { Action: { } action, Items: { Count: > 0 } items }:
+                    handler = collection.InvokeBatch(action, items, e, cancellationToken);
                     break;
                 case ("submit", UiForm { HasSubmit: true } form):
                     var (values, errors) = FormValidator.Validate(form, pageEvent.Values);

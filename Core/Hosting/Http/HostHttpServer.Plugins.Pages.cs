@@ -78,9 +78,12 @@ internal sealed partial class HostHttpServer
                 PageString(e["element"]) is not { } element)
                 return Results.BadRequest(new { error = "invalid_request", message = "请求内容无效。" });
 
+            var items = e["items"] is JsonArray itemArray
+                ? itemArray.Take(1000).Select(PageString).OfType<string>().Distinct(StringComparer.Ordinal).Take(500).ToArray()
+                : null;
             var outcome = await PluginDashboard.EventAsync(plugin, pageId, ReadState(body["state"]),
                 new PluginPageEvent(kind, element, PageString(e["action"]), PageString(e["item"]),
-                    e["values"] as JsonObject),
+                    e["values"] as JsonObject, items),
                 context.RequestAborted).ConfigureAwait(false);
             return EventResponse(outcome);
         });

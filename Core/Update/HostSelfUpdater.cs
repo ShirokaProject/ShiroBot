@@ -105,10 +105,32 @@ internal static class HostSelfUpdater
     }
 
     /// <summary>Downloads and installs <paramref name="assetDownloadUrl" />, then restarts the host.</summary>
-    public static async Task<HostPowerResult> ApplyAsync(
+    public static Task<HostPowerResult> ApplyAsync(
         string assetDownloadUrl,
         HostPowerControl powerControl,
         CancellationToken cancellationToken = default)
+        => ApplyAsync(async (workRoot, token) =>
+        {
+            var packagePath = Path.Combine(workRoot, "package.zip");
+            await Updater.DownloadFileAsync(assetDownloadUrl, packagePath, token).ConfigureAwait(false);
+            var extractRoot = Path.Combine(workRoot, "extract");
+            await ZipFile.ExtractToDirectoryAsync(packagePath, extractRoot, true, token).ConfigureAwait(false);
+            return FindReplacementExecutable(extractRoot);
+        }, powerControl, cancellationToken);
+
+    public static Task<HostPowerResult> ApplyUploadAsync(Stream upload, HostPowerControl powerControl,
+        CancellationToken cancellationToken)
+        => ApplyAsync(async (workRoot, token) =>
+        {
+            var replacement = Path.Combine(workRoot, OperatingSystem.IsWindows() ? "ShiroBot.exe" : "ShiroBot");
+            await using var file = File.Create(replacement);
+            await upload.CopyToAsync(file, token).ConfigureAwait(false);
+            return replacement;
+        }, powerControl, cancellationToken);
+
+    private static async Task<HostPowerResult> ApplyAsync(
+        Func<string, CancellationToken, Task<string>> stageExecutable, HostPowerControl powerControl,
+        CancellationToken cancellationToken)
     {
         if (BlockedReason() is { } blocked) return new HostPowerResult(false, blocked);
         if (!await ApplyGate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
@@ -116,7 +138,7 @@ internal static class HostSelfUpdater
         try
         {
             if (powerControl.IsRequested) return HostPowerResult.Busy;
-            var result = await ApplyCoreAsync(assetDownloadUrl, powerControl, cancellationToken).ConfigureAwait(false);
+            var result = await ApplyCoreAsync(stageExecutable, powerControl, cancellationToken).ConfigureAwait(false);
             if (!result.Ok) BotLog.Error(result.Message);
             return result;
         }
@@ -126,7 +148,8 @@ internal static class HostSelfUpdater
         }
     }
 
-    private static async Task<HostPowerResult> ApplyCoreAsync(string assetDownloadUrl, HostPowerControl powerControl,
+    private static async Task<HostPowerResult> ApplyCoreAsync(
+        Func<string, CancellationToken, Task<string>> stageExecutable, HostPowerControl powerControl,
         CancellationToken cancellationToken)
     {
         var processPath = Path.GetFullPath(Environment.ProcessPath!);
@@ -140,12 +163,7 @@ internal static class HostSelfUpdater
         try
         {
             Directory.CreateDirectory(workRoot);
-            var packagePath = Path.Combine(workRoot, "package.zip");
-            await Updater.DownloadFileAsync(assetDownloadUrl, packagePath, cancellationToken).ConfigureAwait(false);
-            var extractRoot = Path.Combine(workRoot, "extract");
-            await ZipFile.ExtractToDirectoryAsync(packagePath, extractRoot, true, cancellationToken)
-                .ConfigureAwait(false);
-            var replacement = FindReplacementExecutable(extractRoot);
+            var replacement = await stageExecutable(workRoot, cancellationToken).ConfigureAwait(false);
 
             if (!OperatingSystem.IsWindows())
                 File.SetUnixFileMode(replacement,

@@ -393,6 +393,8 @@ public abstract class UiCollection : UiNode
 
     public abstract IReadOnlyList<UiActionInfo> Actions { get; }
 
+    public virtual IReadOnlyList<UiActionInfo> BatchActions => [];
+
     /// <summary>按当前数据生成每一行。</summary>
     public abstract IReadOnlyList<UiRow> Rows();
 
@@ -400,6 +402,14 @@ public abstract class UiCollection : UiNode
     [EditorBrowsable(EditorBrowsableState.Never)]
     public abstract Task<DashboardResult>? Invoke(string actionId, string key, DashboardEvent e,
         CancellationToken cancellationToken);
+
+    /// <summary>由宿主调用：对 <paramref name="keys" /> 对应的多个条目执行批量操作；操作或任何匹配条目不存在时返回 null。</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public virtual Task<DashboardResult>? InvokeBatch(string actionId, IReadOnlyList<string> keys, DashboardEvent e,
+        CancellationToken cancellationToken)
+    {
+        return null;
+    }
 }
 
 public abstract class UiCollection<T> : UiCollection
@@ -408,12 +418,17 @@ public abstract class UiCollection<T> : UiCollection
         List<(UiActionInfo Info, Func<T, DashboardEvent, CancellationToken, Task<DashboardResult>> Handler,
             Func<T, bool>? When)> _actions = [];
 
+    private readonly
+        List<(UiActionInfo Info, Func<IReadOnlyList<T>, DashboardEvent, CancellationToken, Task<DashboardResult>> Handler)>
+        _batchActions = [];
+
     private protected UiCollection(IEnumerable<T> items)
     {
         Items = [.. items];
     }
 
     public override IReadOnlyList<UiActionInfo> Actions => [.. _actions.Select(action => action.Info)];
+    public override IReadOnlyList<UiActionInfo> BatchActions => [.. _batchActions.Select(action => action.Info)];
 
     private protected IReadOnlyList<T> Items { get; }
 
@@ -430,6 +445,17 @@ public abstract class UiCollection<T> : UiCollection
         if (_actions.Any(action => string.Equals(action.Info.Id, id, StringComparison.OrdinalIgnoreCase)))
             throw new ArgumentException($"操作 {id} 已经声明过。", nameof(id));
         _actions.Add((new UiActionInfo(id, label, confirm, danger), handler, when));
+    }
+
+    private protected void AddBatchAction(string id, string label,
+        Func<IReadOnlyList<T>, DashboardEvent, CancellationToken, Task<DashboardResult>> handler,
+        string? confirm, bool danger)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        ArgumentNullException.ThrowIfNull(handler);
+        if (_batchActions.Any(action => string.Equals(action.Info.Id, id, StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException($"批量操作 {id} 已经声明过。", nameof(id));
+        _batchActions.Add((new UiActionInfo(id, label, confirm, danger), handler));
     }
 
     public override IReadOnlyList<UiRow> Rows()
@@ -452,6 +478,17 @@ public abstract class UiCollection<T> : UiCollection
         return Items.Where(item => string.Equals(KeyOf(item), key, StringComparison.Ordinal))
             .Select(item => action.When?.Invoke(item) == false ? null : action.Handler(item, e, cancellationToken))
             .FirstOrDefault();
+    }
+
+    public override Task<DashboardResult>? InvokeBatch(string actionId, IReadOnlyList<string> keys, DashboardEvent e,
+        CancellationToken cancellationToken)
+    {
+        var action = _batchActions.FirstOrDefault(candidate =>
+            string.Equals(candidate.Info.Id, actionId, StringComparison.OrdinalIgnoreCase));
+        if (action.Handler is null || keys.Count == 0) return null;
+        var wanted = keys.ToHashSet(StringComparer.Ordinal);
+        var selected = Items.Where(item => wanted.Contains(KeyOf(item))).ToArray();
+        return selected.Length == 0 ? null : action.Handler(selected, e, cancellationToken);
     }
 }
 
@@ -481,6 +518,15 @@ public sealed class UiTable<T> : UiCollection<T>
         string? confirm = null, bool danger = false, Func<T, bool>? when = null)
     {
         AddAction(id, label, handler, confirm, danger, when);
+        return this;
+    }
+
+    /// <summary>批量操作；声明后表格左侧显示复选框，勾选条目后可一次执行。</summary>
+    public UiTable<T> BatchAction(string id, string label,
+        Func<IReadOnlyList<T>, DashboardEvent, CancellationToken, Task<DashboardResult>> handler,
+        string? confirm = null, bool danger = false)
+    {
+        AddBatchAction(id, label, handler, confirm, danger);
         return this;
     }
 

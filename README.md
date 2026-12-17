@@ -15,8 +15,8 @@
 
 ## 快速开始
 
-从 [Releases](https://github.com/ShirokaProject/ShiroBot/releases) 下载安装包运行，或使用 Docker 部署，详见[安装与启动](https://docs.shiroka.org/guide/installation)。  
-启动后打开 `http://127.0.0.1:7001/dashboard/` 就能看到控制面板啦～  
+**从 [Releases](https://github.com/ShirokaProject/ShiroBot/releases) 下载安装包运行，或使用 Docker 部署，详见[安装与启动](https://docs.shiroka.org/guide/installation)。**  
+启动后打开 `http://127.0.0.1:7001/dashboard/` 就能看到控制面板啦～
 登录密钥在启动日志里，记得找一下哦 (｡･ω･｡)ﾉ
 
 ## 开发插件与适配器
