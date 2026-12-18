@@ -1,5 +1,5 @@
 using System.Globalization;
-using System.Text;
+using System.Reflection;
 using System.Text.Json;
 using ShiroBot.Hosting.Runtime;
 using ShiroBot.SDK.Abstractions;
@@ -21,6 +21,9 @@ public class ConfigManager(string? coreConfigPath = null)
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
         WriteIndented = true,
         IndentSize = 4,
+        BlankLineBeforeTableHeaders = true,
+        NewLine = OperatingSystem.IsWindows() ? TomlNewLineKind.CrLf : TomlNewLineKind.Lf,
+        ArrayLayout = TomlArrayLayout.Inline,
         MaxDepth = 64,
         DefaultIgnoreCondition = TomlIgnoreCondition.WhenWritingNull
     };
@@ -158,63 +161,24 @@ public class ConfigManager(string? coreConfigPath = null)
         File.WriteAllText(path, updated);
     }
 
-    private static bool IsTomlHeader(string trimmed)
-    {
-        if (!trimmed.StartsWith('[') || !trimmed.EndsWith(']')) return false;
-
-        if (trimmed.StartsWith("[[") && trimmed.EndsWith("]]")) return trimmed[2..^2].Trim().Length > 0;
-
-        return trimmed[1..^1].Trim().Length > 0;
-    }
-
-    private static bool TryGetTomlKey(string line, out string key)
-    {
-        key = string.Empty;
-        var trimmed = line.Trim();
-        if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith('#') || trimmed.StartsWith('[')) return false;
-
-        var equalsIndex = trimmed.IndexOf('=');
-        if (equalsIndex <= 0) return false;
-
-        key = trimmed[..equalsIndex].Trim();
-        return !string.IsNullOrEmpty(key);
-    }
-
     private static string SerializeToml<T>(T config, TomlSerializerOptions options) where T : class
     {
-        var toml = FormatToml(TomlSerializer.Serialize(config, options));
-        var comments = typeof(T).GetProperties()
-            .Select(property => new
-            {
-                Key = JsonNamingPolicy.SnakeCaseLower.ConvertName(property.Name),
-                Field = property.GetCustomAttributes(typeof(ConfigFieldAttribute), true)
-                    .OfType<ConfigFieldAttribute>()
-                    .FirstOrDefault()
-            })
-            .Where(item => item.Field is not null)
-            .ToDictionary(
-                item => item.Key,
-                item => CreateConfigCommentLines(item.Field!),
-                StringComparer.OrdinalIgnoreCase);
-
-        if (comments.Count == 0) return toml;
-
-        var lines = toml.Replace("\r\n", "\n").Split('\n');
-        var result = new List<string>(lines.Length + comments.Count * 2);
-        var inTopLevel = true;
-        foreach (var line in lines)
+        var toml = TomlSerializer.Serialize(config, options);
+        var comments = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var property in typeof(T).GetProperties())
         {
-            var trimmed = line.Trim();
-            if (IsTomlHeader(trimmed)) inTopLevel = false;
-
-            if (inTopLevel && TryGetTomlKey(line, out var key) && comments.TryGetValue(key, out var commentLines))
-                result.AddRange(commentLines);
-
-            result.Add(line);
+            if (GetConfigField(property) is not { } field) continue;
+            var key = JsonNamingPolicy.SnakeCaseLower.ConvertName(property.Name);
+            comments.Add(key, CreateConfigCommentLines(field));
         }
 
-        return string.Join(Environment.NewLine, result).TrimEnd() + Environment.NewLine;
+        // Keep the trailing blank line used by unannotated models, including an empty config.
+        if (comments.Count == 0 || toml.Length == 0) return toml + Environment.NewLine;
+        return TomlDocumentEditor.AddRootComments(toml, comments);
     }
+
+    private static ConfigFieldAttribute? GetConfigField(PropertyInfo property) =>
+        property.GetCustomAttributes(typeof(ConfigFieldAttribute), true).OfType<ConfigFieldAttribute>().FirstOrDefault();
 
     private static T CreateConfigDefaults<T>() where T : class, new()
     {
@@ -222,10 +186,7 @@ public class ConfigManager(string? coreConfigPath = null)
         foreach (var property in typeof(T).GetProperties())
         {
             if (!property.CanWrite) continue;
-            var field = property.GetCustomAttributes(typeof(ConfigFieldAttribute), true)
-                .OfType<ConfigFieldAttribute>()
-                .FirstOrDefault();
-            if (field?.Default is not { } declaredDefault) continue;
+            if (GetConfigField(property)?.Default is not { } declaredDefault) continue;
 
             var targetType = Nullable.GetUnderlyingType(property.PropertyType) ?? property.PropertyType;
             object? value;
@@ -314,27 +275,5 @@ public class ConfigManager(string? coreConfigPath = null)
                 if (!comments.Contains(comment, StringComparer.Ordinal)) comments.Add(comment);
             }
         }
-    }
-
-    private static string FormatToml(string toml)
-    {
-        var lines = toml.Replace("\r\n", "\n").Split('\n');
-        var builder = new StringBuilder();
-
-        foreach (var line in lines)
-        {
-            var trimmed = line.TrimStart();
-            var isTableHeader = trimmed.StartsWith('[') && trimmed.EndsWith(']');
-
-            if (isTableHeader && builder.Length > 0)
-            {
-                var current = builder.ToString();
-                if (!current.EndsWith("\n\n", StringComparison.Ordinal)) builder.AppendLine();
-            }
-
-            builder.AppendLine(line);
-        }
-
-        return builder.ToString();
     }
 }

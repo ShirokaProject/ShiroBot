@@ -2,6 +2,8 @@ using System.Collections;
 using System.Globalization;
 using System.Text;
 using Tomlyn;
+using Tomlyn.Helpers;
+using Tomlyn.Model;
 using Tomlyn.Parsing;
 using Tomlyn.Syntax;
 
@@ -14,6 +16,26 @@ internal readonly record struct TomlChange(string KeyPath, object? Value, TomlCh
 /// <summary>Edits TOML source without owning its file, serializer settings or configuration model.</summary>
 internal static class TomlDocumentEditor
 {
+    // Only annotate root assignments. Lines inside a multiline string can also look like keys or table headers.
+    public static string AddRootComments(string toml, IReadOnlyDictionary<string, List<string>> comments)
+    {
+        var document = SyntaxParser.ParseStrict(toml);
+        foreach (var item in document.KeyValues)
+        {
+            if (item.Key is not { DotKeys.ChildrenCount: 0 } key ||
+                !comments.TryGetValue(Segments(key).First(), out var lines)) continue;
+
+            var trivia = item.LeadingTrivia ??= [];
+            foreach (var line in lines)
+            {
+                trivia.Add(new SyntaxTrivia(TokenKind.Comment, line));
+                trivia.Add(new SyntaxTrivia(TokenKind.NewLine, item.EndOfLineToken?.Text ?? Environment.NewLine));
+            }
+        }
+
+        return document.ToString();
+    }
+
     public static string Apply(string current, IEnumerable<TomlChange> changes)
     {
         DocumentSyntax? document = null;
@@ -368,73 +390,28 @@ internal static class TomlDocumentEditor
         return body.Append(sections).ToString();
     }
 
-    internal static string FormatTomlKey(string key)
-    {
-        return key.Length > 0 && key.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '_' or '-')
-            ? key
-            : QuoteTomlString(key);
-    }
+    internal static string FormatTomlKey(string key) => new KeySyntax(key).ToString();
 
     private static string FormatTomlValue(object? value)
     {
         return value switch
         {
-            null => "\"\"",
-            string text => QuoteTomlString(text),
-            bool boolean => boolean ? "true" : "false",
+            bool boolean => TomlFormatHelper.ToString(boolean),
             sbyte or byte or short or ushort or int or uint or long or ulong => Convert.ToString(value,
                 CultureInfo.InvariantCulture)!,
-            float or double or decimal => FormatTomlFloat(Convert.ToDouble(value, CultureInfo.InvariantCulture)),
-            Enum enumValue => QuoteTomlString(enumValue.ToString()),
+            // Preserve the existing spelling of positive infinity (Tomlyn emits "+inf").
+            float.PositiveInfinity or double.PositiveInfinity => "inf",
+            float or double or decimal =>
+                TomlFormatHelper.ToString(Convert.ToDouble(value, CultureInfo.InvariantCulture)),
             TomlDateTime date => date.ToString(),
             IDictionary table => "{ " + string.Join(", ", table.Keys.Cast<object>().Select(key =>
                                      $"{FormatTomlKey(Convert.ToString(key, CultureInfo.InvariantCulture)!)} = {FormatTomlValue(table[key])}")) +
                                  " }",
-            IEnumerable items and not string => FormatTomlArray(items),
-            _ => QuoteTomlString(value.ToString() ?? string.Empty)
+            string[] strings when !strings.Contains(null) => new ArraySyntax(strings).ToString(),
+            IEnumerable items and not string =>
+                "[" + string.Join(", ", items.Cast<object?>().Select(FormatTomlValue)) + "]",
+            _ => TomlFormatHelper.ToString(value?.ToString() ?? string.Empty, TomlPropertyDisplayKind.Default)
         };
-    }
-
-    // A whole number written as "1" would turn a float setting into an integer on the next load.
-    private static string FormatTomlFloat(double value)
-    {
-        return double.IsNaN(value) ? "nan"
-            : double.IsPositiveInfinity(value) ? "inf"
-            : double.IsNegativeInfinity(value) ? "-inf"
-            : value.ToString("R", CultureInfo.InvariantCulture) is var text &&
-              text.IndexOfAny(['.', 'E', 'e']) < 0 ? text + ".0"
-            : value.ToString("R", CultureInfo.InvariantCulture);
-    }
-
-    private static string FormatTomlArray(IEnumerable items)
-    {
-        var values = items.Cast<object?>().Select(FormatTomlValue);
-        return "[" + string.Join(", ", values) + "]";
-    }
-
-    // TOML basic string: escape only quotes, backslashes and control characters. Non-ASCII text such as
-    // Chinese names is written as-is (JSON serialization escaped it to \uXXXX).
-    private static string QuoteTomlString(string value)
-    {
-        var builder = new StringBuilder(value.Length + 2).Append('"');
-        foreach (var ch in value)
-            switch (ch)
-            {
-                case '"': builder.Append("\\\""); break;
-                case '\\': builder.Append(@"\\"); break;
-                case '\b': builder.Append("\\b"); break;
-                case '\t': builder.Append("\\t"); break;
-                case '\n': builder.Append("\\n"); break;
-                case '\f': builder.Append("\\f"); break;
-                case '\r': builder.Append("\\r"); break;
-                default:
-                    if (char.IsControl(ch))
-                        builder.Append("\\u").Append(((int)ch).ToString("X4", CultureInfo.InvariantCulture));
-                    else builder.Append(ch);
-                    break;
-            }
-
-        return builder.Append('"').ToString();
     }
 
     private sealed record SpanEdit(int Offset, int Length, string Text, int Order);
