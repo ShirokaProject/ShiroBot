@@ -52,7 +52,7 @@ internal static class TomlDocumentEditor
         }
     }
 
-    private static string[] ReadPath(string keyPath)
+    internal static string[] ReadPath(string keyPath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(keyPath);
         if (keyPath.Contains('"') || keyPath.Contains('\''))
@@ -368,7 +368,7 @@ internal static class TomlDocumentEditor
         return body.Append(sections).ToString();
     }
 
-    private static string FormatTomlKey(string key)
+    internal static string FormatTomlKey(string key)
     {
         return key.Length > 0 && key.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '_' or '-')
             ? key

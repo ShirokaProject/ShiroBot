@@ -49,11 +49,11 @@ internal static class AdapterInstanceStore
 
     public static Dictionary<string, object?> ReadObject(string path)
     {
-        return File.Exists(path)
-            ? Normalize(TomlSerializer.Deserialize<Dictionary<string, object?>>(File.ReadAllText(path)) ??
-                        new Dictionary<string, object?>())
-            : new Dictionary<string, object?>();
+        return File.Exists(path) ? ParseObject(File.ReadAllText(path)) : new Dictionary<string, object?>();
     }
+
+    private static Dictionary<string, object?> ParseObject(string text) =>
+        Normalize(TomlSerializer.Deserialize<Dictionary<string, object?>>(text) ?? []);
 
     public static List<PackageAdapterInstance> Read(string path)
     {
@@ -185,11 +185,15 @@ internal static class AdapterInstanceStore
                 "shiro-instance-" + Guid.NewGuid().ToString("N") + ".toml");
             try
             {
-                File.WriteAllText(temporary, TomlSerializer.Serialize(ToTomlTable(GetConfig(path, id))));
+                var original = TomlSerializer.Serialize(ToTomlTable(GetConfig(path, id)));
+                File.WriteAllText(temporary, original);
                 if (!OperatingSystem.IsWindows())
                     File.SetUnixFileMode(temporary, UnixFileMode.UserRead | UnixFileMode.UserWrite);
                 patch(temporary);
-                var config = ReadObject(temporary);
+                // A no-op on one instance must not reformat the shared [[instances]] blocks.
+                var updated = File.ReadAllText(temporary);
+                if (updated == original) return;
+                var config = ParseObject(updated);
                 Update(path, id, item => item.Config = config);
             }
             finally

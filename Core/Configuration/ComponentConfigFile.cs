@@ -50,27 +50,13 @@ internal static class ComponentConfigFile
         var fields = new Dictionary<string, ConfigSchemaItem>(StringComparer.OrdinalIgnoreCase);
         AddSchemaFields(fields, schema, string.Empty);
 
-        // Validate everything before writing anything, so a rejected save never leaves a half-written file.
-        var writes = new List<(string Key, object? Value)>();
-        CollectComponentConfigPatch(fields, patch, string.Empty, writes);
-
-        configManager.ApplyChanges(configPath, original => PlanChanges(Parse(original), writes));
-    }
-
-    private static IEnumerable<TomlChange> PlanChanges(IReadOnlyDictionary<string, object?> current,
-        IEnumerable<(string Key, object? Value)> writes)
-    {
-        foreach (var (key, value) in writes)
+        configManager.ApplyChanges(configPath, original =>
         {
-            // The dashboard submits the whole config; unchanged values are skipped so untouched
-            // tables, [[arrays]] and their formatting stay exactly as the user wrote them.
-            var exists = TryGetConfigValue(current, key, out var existing);
-            if (exists && ConfigValuesEqual(existing, value)) continue;
-            // Tables and lists of tables have several TOML forms ([key], [[key]], inline) and must be
-            // replaced as a whole; plain values and plain lists are updated in place.
-            var replace = ContainsConfigTable(value) || (exists && ContainsConfigTable(existing));
-            yield return new TomlChange(key, value, replace ? TomlChangeKind.Replace : TomlChangeKind.Set);
-        }
+            // Finish validation and comparison against one snapshot before the editor sees any changes.
+            var changes = new List<TomlChange>();
+            CollectComponentConfigPatch(fields, patch, Parse(original), string.Empty, changes);
+            return changes;
+        });
     }
 
     private static void AddSchemaFields(Dictionary<string, ConfigSchemaItem> map, IEnumerable<ConfigSchemaItem> items,
@@ -87,12 +73,13 @@ internal static class ComponentConfigFile
     private static void CollectComponentConfigPatch(
         IReadOnlyDictionary<string, ConfigSchemaItem> schema,
         JsonElement patch,
+        IReadOnlyDictionary<string, object?>? current,
         string prefix,
-        List<(string Key, object? Value)> writes)
+        List<TomlChange> changes)
     {
         foreach (var property in patch.EnumerateObject())
         {
-            var segment = ConfigSchemaItem.NormalizeKey(property.Name);
+            var (segment, exists, existing) = ResolveProperty(current, property.Name);
             var key = prefix.Length == 0 ? segment : $"{prefix}.{segment}";
             schema.TryGetValue(key, out var field);
             if (property.Value.ValueKind == JsonValueKind.Object && field?.ValueType != "object")
@@ -100,39 +87,39 @@ internal static class ComponentConfigFile
                 if (field is not null && field.ValueType != "section")
                     throw new InvalidOperationException($"配置项 {key} 的值类型不符合 Schema ({field.ValueType})。");
                 // A known section is written field by field, keeping keys that the submitted object omits.
-                CollectComponentConfigPatch(schema, property.Value, key, writes);
+                CollectComponentConfigPatch(schema, property.Value, existing as IReadOnlyDictionary<string, object?>,
+                    key, changes);
                 continue;
             }
 
             var value = ConvertJsonValue(property.Value);
             if (field is not null) ValidateConfigValue(field, key, value);
-            writes.Add((key, value));
+            // Dashboard submits unchanged fields too. Preserve their original text and table layout.
+            if (exists && ConfigValuesEqual(existing, value)) continue;
+            var replace = ContainsConfigTable(value) || (exists && ContainsConfigTable(existing));
+            changes.Add(new TomlChange(key, value, replace ? TomlChangeKind.Replace : TomlChangeKind.Set));
         }
     }
 
-    private static bool TryGetConfigValue(IReadOnlyDictionary<string, object?> config, string keyPath,
-        out object? value)
+    private static (string Segment, bool Exists, object? Value) ResolveProperty(
+        IReadOnlyDictionary<string, object?>? current, string name)
     {
-        value = null;
-        object? node = config;
-        foreach (var part in keyPath.Split('.'))
+        // GET returns literal TOML keys as JSON property names. Prefer an existing "a.b" over
+        // the legacy flat path a.b, including when the document contains both forms.
+        if (current is not null && current.TryGetValue(name, out var value))
+            return (TomlDocumentEditor.FormatTomlKey(name), true, value);
+
+        var segment = ConfigSchemaItem.NormalizeKey(name);
+        object? node = current;
+        foreach (var part in TomlDocumentEditor.ReadPath(segment))
         {
-            if (node is not IReadOnlyDictionary<string, object?> && node is not IDictionary<string, object?>)
-                return false;
-            var found = node switch
-            {
-                IReadOnlyDictionary<string, object?> readOnly => readOnly.FirstOrDefault(pair =>
-                    string.Equals(pair.Key, part, StringComparison.OrdinalIgnoreCase)),
-                IDictionary<string, object?> writable => writable.FirstOrDefault(pair =>
-                    string.Equals(pair.Key, part, StringComparison.OrdinalIgnoreCase)),
-                _ => default
-            };
-            if (found.Key is null) return false;
+            if (node is not IReadOnlyDictionary<string, object?> table) return (segment, false, null);
+            var found = table.FirstOrDefault(pair => pair.Key.Equals(part, StringComparison.OrdinalIgnoreCase));
+            if (found.Key is null) return (segment, false, null);
             node = found.Value;
         }
 
-        value = node;
-        return true;
+        return (segment, true, node);
     }
 
     private static bool ConfigValuesEqual(object? left, object? right)
