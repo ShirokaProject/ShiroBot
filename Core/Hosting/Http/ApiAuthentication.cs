@@ -36,9 +36,34 @@ internal static class ApiAuthentication
                     statusCode: StatusCodes.Status401Unauthorized);
             }
 
-            if (client is not null) _ = accessGuard!.RecordSuccess(client, userAgent);
+            if (client is not null)
+            {
+                var identity = new ApiClientIdentity(
+                    ReadDeviceToken(http),
+                    ReadHeaderToken(http, ApiAccessGuard.ClientFingerprintHeader));
+                var signIn = accessGuard!.RecordSuccess(client, userAgent, identity);
+                if (signIn.IssuedDeviceToken is { Length: > 0 } issued)
+                    http.Response.Headers[ApiAccessGuard.DeviceTokenHeader] = issued;
+            }
             return await next(context).ConfigureAwait(false);
         });
+    }
+
+    private static string? ReadDeviceToken(HttpContext context)
+    {
+        var header = ReadHeaderToken(context, ApiAccessGuard.DeviceTokenHeader);
+        if (header is not null) return header;
+        return context.Request.Query.TryGetValue(ApiAccessGuard.DeviceTokenQueryParam, out var query)
+            ? query.ToString().Trim() is { Length: > 0 } value ? value : null
+            : null;
+    }
+
+    private static string? ReadHeaderToken(HttpContext context, string headerName)
+    {
+        return context.Request.Headers.TryGetValue(headerName, out var header) &&
+               header.ToString().Trim() is { Length: > 0 } value
+            ? value
+            : null;
     }
 
     private enum ApiKeyCheck

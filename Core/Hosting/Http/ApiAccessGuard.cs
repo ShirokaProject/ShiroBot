@@ -18,11 +18,15 @@ namespace ShiroBot.Hosting.Http;
 internal sealed class ApiAccessGuard
 {
     internal const string LogSource = HostLogHub.LogSourceKind.Login;
+    internal const string DeviceTokenHeader = "X-ShiroBot-Device-Token";
+    internal const string ClientFingerprintHeader = "X-ShiroBot-Client-Fingerprint";
+    internal const string DeviceTokenQueryParam = "device_token";
 
     // Requests of one client closer together than this are one sign-in, not one per poll.
     internal static readonly TimeSpan SessionGap = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan KnownDeviceRetention = TimeSpan.FromDays(180);
     private const int MaxKnownDevices = 500;
+    private const int MaxLoggedUserAgentLength = 512;
 
     private readonly ApiHostConfig _config;
     private readonly HostLogHub _logs;
@@ -33,6 +37,7 @@ internal sealed class ApiAccessGuard
     private readonly Dictionary<IPAddress, Queue<DateTimeOffset>> _failures = [];
     private readonly ConcurrentDictionary<IPAddress, DateTimeOffset> _bans = new();
     private readonly Dictionary<string, DateTimeOffset> _sessions = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _issuedTokens = new(StringComparer.Ordinal);
     private readonly Dictionary<string, KnownDevice> _knownDevices;
 
     public ApiAccessGuard(ApiHostConfig config, HostLogHub logs, string? knownDevicesPath,
@@ -78,10 +83,10 @@ internal sealed class ApiAccessGuard
     public void RecordFailure(IPAddress address, string? userAgent)
     {
         var now = _clock.GetUtcNow();
-        var device = DescribeUserAgent(userAgent);
+        var fullUa = FormatUserAgent(userAgent);
         if (!_config.BanEnabled || Matches(address, _config.BanIgnore))
         {
-            _logs.Record(LogSource, "warning", $"密钥错误：{address}，{device}");
+            _logs.Record(LogSource, "warning", $"密钥错误：{address}，{fullUa}");
             return;
         }
 
@@ -101,7 +106,7 @@ internal sealed class ApiAccessGuard
                 _bans[address] = until;
                 _logs.Record(LogSource, "error",
                     $"已封禁 {address}：{_config.BanFindMinutes} 分钟内密钥错误 {count} 次，" +
-                    $"至 {until.ToLocalTime():yyyy-MM-dd HH:mm} 解除（{device}）");
+                    $"至 {until.ToLocalTime():yyyy-MM-dd HH:mm} 解除（{fullUa}）");
                 return;
             }
 
@@ -109,7 +114,7 @@ internal sealed class ApiAccessGuard
         }
 
         _logs.Record(LogSource, "warning",
-            $"密钥错误：{address}，{device}（{_config.BanFindMinutes} 分钟内第 {count} 次，{_config.BanMaxFailures} 次后封禁）");
+            $"密钥错误：{address}，{fullUa}（{_config.BanFindMinutes} 分钟内第 {count} 次，{_config.BanMaxFailures} 次后封禁）");
     }
 
     /// <summary>
@@ -118,41 +123,175 @@ internal sealed class ApiAccessGuard
     /// </summary>
     public Task RecordSuccess(IPAddress address, string? userAgent)
     {
+        return RecordSuccess(address, userAgent, default).Notification;
+    }
+
+    /// <summary>
+    ///     A request with the right key and optional browser Dashboard client identity. Browser clients negotiate a
+    ///     persistent device token (backed by their fingerprint) so IP jumps and browser updates stay one known device
+    ///     without re-alerting or spamming sign-in logs; direct API clients remain IP + User-Agent based.
+    /// </summary>
+    public SignInResult RecordSuccess(IPAddress address, string? userAgent, ApiClientIdentity client)
+    {
         var now = _clock.GetUtcNow();
-        var device = DescribeUserAgent(userAgent);
-        var sessionKey = DeviceKey(address, userAgent);
-        var deviceKey = KnownDeviceKey(address, userAgent);
+        var fullUa = FormatUserAgent(userAgent);
+        var normalizedToken = NormalizeOpaqueId(client.DeviceToken);
+        var normalizedFp = NormalizeOpaqueId(client.ClientFingerprint);
+        var tokenKey = normalizedToken is null ? null : "dev:" + HashOpaque(normalizedToken);
+        var fpKey = normalizedFp is null ? null : "fp:" + HashOpaque(normalizedFp);
+        var isBrowserClient = tokenKey is not null || fpKey is not null;
+        var ipUaKey = DeviceKey(address, userAgent);
+        var uaKey = KnownDeviceKey(address, userAgent);
+
         bool newDevice;
+        string? issuedToken = null;
         lock (_lock)
         {
             _failures.Remove(address);
-            if (_sessions.TryGetValue(sessionKey, out var last) && now - last < SessionGap)
+
+            if (isBrowserClient)
             {
-                _sessions[sessionKey] = now;
-                return Task.CompletedTask;
+                string? matchedKey = null;
+                KnownDevice? known = null;
+
+                if (tokenKey is not null && _knownDevices.TryGetValue(tokenKey, out var byToken))
+                {
+                    matchedKey = tokenKey;
+                    known = byToken;
+                }
+                else if (fpKey is not null)
+                {
+                    if (_knownDevices.TryGetValue(fpKey, out var byFp))
+                    {
+                        matchedKey = fpKey;
+                        known = byFp;
+                    }
+                    else
+                    {
+                        foreach (var pair in _knownDevices)
+                            if (string.Equals(pair.Value.FingerprintKey, fpKey, StringComparison.Ordinal))
+                            {
+                                matchedKey = pair.Key;
+                                known = pair.Value;
+                                break;
+                            }
+                    }
+                }
+
+                // Upgrade legacy UA / IP+UA entries from older hosts/Dashboards without triggering a false alert.
+                if (known is null)
+                {
+                    if (!string.IsNullOrWhiteSpace(userAgent) &&
+                        _knownDevices.TryGetValue(uaKey, out var byLegacyUa) &&
+                        byLegacyUa.FingerprintKey is null)
+                    {
+                        matchedKey = uaKey;
+                        known = byLegacyUa;
+                    }
+                    else if (_knownDevices.TryGetValue(ipUaKey, out var byLegacyIpUa) &&
+                             byLegacyIpUa.FingerprintKey is null)
+                    {
+                        matchedKey = ipUaKey;
+                        known = byLegacyIpUa;
+                    }
+                }
+
+                string canonicalKey;
+                var migrated = false;
+                if (matchedKey is not null && matchedKey.StartsWith("dev:", StringComparison.Ordinal))
+                {
+                    newDevice = false;
+                    if (string.Equals(tokenKey, matchedKey, StringComparison.Ordinal))
+                    {
+                        canonicalKey = matchedKey;
+                    }
+                    else if (_issuedTokens.TryGetValue(matchedKey, out var recentToken))
+                    {
+                        canonicalKey = matchedKey;
+                        issuedToken = recentToken;
+                    }
+                    else
+                    {
+                        var freshToken = GenerateDeviceToken();
+                        canonicalKey = "dev:" + HashOpaque(freshToken);
+                        _knownDevices.Remove(matchedKey);
+                        if (_sessions.Remove(matchedKey, out var prevSession)) _sessions[canonicalKey] = prevSession;
+                        _issuedTokens[canonicalKey] = freshToken;
+                        issuedToken = freshToken;
+                        migrated = true;
+                    }
+                }
+                else if (matchedKey is not null)
+                {
+                    newDevice = false;
+                    var freshToken = GenerateDeviceToken();
+                    canonicalKey = "dev:" + HashOpaque(freshToken);
+                    _knownDevices.Remove(matchedKey);
+                    if (_sessions.Remove(matchedKey, out var prevSession)) _sessions[canonicalKey] = prevSession;
+                    if (_sessions.Remove(ipUaKey, out var legacySession) &&
+                        (!_sessions.TryGetValue(canonicalKey, out var existing) || legacySession > existing))
+                        _sessions[canonicalKey] = legacySession;
+                    _issuedTokens[canonicalKey] = freshToken;
+                    issuedToken = freshToken;
+                    migrated = true;
+                }
+                else
+                {
+                    newDevice = true;
+                    var freshToken = GenerateDeviceToken();
+                    canonicalKey = "dev:" + HashOpaque(freshToken);
+                    _issuedTokens[canonicalKey] = freshToken;
+                    issuedToken = freshToken;
+                    migrated = true;
+                }
+
+                var updatedFingerprint = fpKey ?? known?.FingerprintKey;
+                var addressChanged = !string.Equals(known?.Address, address.ToString(), StringComparison.Ordinal);
+                var fpChanged = !string.Equals(known?.FingerprintKey, updatedFingerprint, StringComparison.Ordinal);
+
+                if (!newDevice && _sessions.TryGetValue(canonicalKey, out var last) && now - last < SessionGap)
+                {
+                    _sessions[canonicalKey] = now;
+                    _knownDevices[canonicalKey] = new KnownDevice(address.ToString(), fullUa,
+                        known?.FirstSeen ?? now, now, updatedFingerprint);
+                    if (migrated || fpChanged || addressChanged) SaveKnownDevices(now);
+                    return new SignInResult(Task.CompletedTask, issuedToken);
+                }
+
+                _sessions[canonicalKey] = now;
+                PruneSessions(now);
+                _knownDevices[canonicalKey] = new KnownDevice(address.ToString(), fullUa,
+                    known?.FirstSeen ?? now, now, updatedFingerprint);
+                SaveKnownDevices(now);
             }
+            else
+            {
+                if (_sessions.TryGetValue(ipUaKey, out var last) && now - last < SessionGap)
+                {
+                    _sessions[ipUaKey] = now;
+                    return new SignInResult(Task.CompletedTask, null);
+                }
 
-            _sessions[sessionKey] = now;
-            if (_sessions.Count > 1000)
-                foreach (var stale in _sessions.Where(pair => now - pair.Value >= SessionGap).Select(pair => pair.Key)
-                             .ToArray())
-                    _sessions.Remove(stale);
+                _sessions[ipUaKey] = now;
+                PruneSessions(now);
 
-            // Older versions keyed known devices by IP and User-Agent. Migrate that entry
-            // when this browser returns from the same address after upgrading.
-            if (!_knownDevices.TryGetValue(deviceKey, out var known) && deviceKey != sessionKey)
-                _knownDevices.Remove(sessionKey, out known);
-            newDevice = known is null;
-            _knownDevices[deviceKey] = new KnownDevice(address.ToString(), device,
-                known?.FirstSeen ?? now, now);
-            SaveKnownDevices(now);
+                // Older versions keyed known devices by IP and User-Agent. Migrate that entry
+                // when this client returns from the same address after upgrading.
+                if (!_knownDevices.TryGetValue(uaKey, out var known) && uaKey != ipUaKey)
+                    _knownDevices.Remove(ipUaKey, out known);
+                newDevice = known is null;
+                _knownDevices[uaKey] = new KnownDevice(address.ToString(), fullUa,
+                    known?.FirstSeen ?? now, now);
+                SaveKnownDevices(now);
+            }
         }
 
-        _logs.Record(LogSource, "info", $"登录成功：{address}，{device}{(newDevice ? "（新设备）" : "")}");
-        if (!newDevice) return Task.CompletedTask;
-        return NotifyAsync(
-            $"【ShiroBot 安全提醒】新设备登录了宿主 API\n时间：{now.ToLocalTime():yyyy-MM-dd HH:mm:ss}\nIP：{address}\nUserAgent：{FormatUserAgent(userAgent)}\n" +
+        _logs.Record(LogSource, "info", $"登录成功：{address}，{fullUa}{(newDevice ? "（新设备）" : "")}");
+        if (!newDevice) return new SignInResult(Task.CompletedTask, issuedToken);
+        var notification = NotifyAsync(
+            $"【ShiroBot 安全提醒】新设备登录了宿主 API\n时间：{now.ToLocalTime():yyyy-MM-dd HH:mm:ss}\nIP：{address}\nUserAgent：{fullUa}\n" +
             "不是你本人的话，请在控制台执行 api token 更换 API 密钥。");
+        return new SignInResult(notification, issuedToken);
     }
 
     /// <summary>Lifts bans: one address, or every one when it is null. Returns how many were lifted.</summary>
@@ -199,6 +338,39 @@ internal sealed class ApiAccessGuard
                 _failures.Remove(address);
     }
 
+    private void PruneSessions(DateTimeOffset now)
+    {
+        if (_sessions.Count <= 1000) return;
+        foreach (var stale in _sessions.Where(pair => now - pair.Value >= SessionGap).Select(pair => pair.Key)
+                     .ToArray())
+            _sessions.Remove(stale);
+    }
+
+    private static string? NormalizeOpaqueId(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var trimmed = value.Trim();
+        if (trimmed.Length is < 16 or > 128) return null;
+        foreach (var ch in trimmed)
+            if (!char.IsAsciiLetterOrDigit(ch) && ch is not ('-' or '_' or '.'))
+                return null;
+        return trimmed;
+    }
+
+    private static string HashOpaque(string value)
+    {
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(value));
+        return Convert.ToHexStringLower(bytes, 0, 16);
+    }
+
+    private static string GenerateDeviceToken()
+    {
+        return Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))
+            .TrimEnd('=')
+            .Replace('+', '-')
+            .Replace('/', '_');
+    }
+
     // Session throttling remains per IP and User-Agent.
     private static string DeviceKey(IPAddress address, string? userAgent)
     {
@@ -243,10 +415,13 @@ internal sealed class ApiAccessGuard
         return trimmed.Length <= 60 ? trimmed : trimmed[..60] + "…";
     }
 
-    private static string FormatUserAgent(string? userAgent)
+    internal static string FormatUserAgent(string? userAgent)
     {
         if (string.IsNullOrWhiteSpace(userAgent)) return "未知客户端";
-        return string.Concat(userAgent.Trim().Select(character => char.IsControl(character) ? ' ' : character));
+        var cleaned = string.Concat(userAgent.Trim().Select(character => char.IsControl(character) ? ' ' : character));
+        return cleaned.Length <= MaxLoggedUserAgentLength
+            ? cleaned
+            : cleaned[..MaxLoggedUserAgentLength] + "…";
     }
 
     internal static bool Matches(IPAddress address, IEnumerable<string> entries)
@@ -319,10 +494,18 @@ internal sealed class ApiAccessGuard
     {
         foreach (var stale in _knownDevices.Where(pair => now - pair.Value.LastSeen > KnownDeviceRetention)
                      .Select(pair => pair.Key).ToArray())
+        {
             _knownDevices.Remove(stale);
+            _issuedTokens.Remove(stale);
+        }
+
         foreach (var oldest in _knownDevices.OrderBy(pair => pair.Value.LastSeen)
                      .Take(Math.Max(0, _knownDevices.Count - MaxKnownDevices)).Select(pair => pair.Key).ToArray())
+        {
             _knownDevices.Remove(oldest);
+            _issuedTokens.Remove(oldest);
+        }
+
         if (_knownDevicesPath is null) return;
         try
         {
@@ -337,5 +520,14 @@ internal sealed class ApiAccessGuard
         }
     }
 
-    internal sealed record KnownDevice(string Address, string Device, DateTimeOffset FirstSeen, DateTimeOffset LastSeen);
+    internal sealed record KnownDevice(
+        string Address,
+        string Device,
+        DateTimeOffset FirstSeen,
+        DateTimeOffset LastSeen,
+        string? FingerprintKey = null);
 }
+
+internal readonly record struct ApiClientIdentity(string? DeviceToken, string? ClientFingerprint);
+
+internal readonly record struct SignInResult(Task Notification, string? IssuedDeviceToken);

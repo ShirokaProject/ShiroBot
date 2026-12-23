@@ -74,9 +74,10 @@ internal static class ApiAccessGuardVerification
         Check(guard.GetBanEnd(Attacker) is null, "Bans applied while turned off.");
 
         var history = logs.GetHistory(ApiAccessGuard.LogSource, 100).Select(entry => entry.Message).ToArray();
-        Check(history.Any(message => message.StartsWith("已封禁 203.0.113.5", StringComparison.Ordinal)) &&
-              history.Any(message => message.StartsWith("密钥错误：203.0.113.5，curl", StringComparison.Ordinal)),
-            "Failures and bans are missing from the 登录 log.");
+        Check(history.Any(message => message.StartsWith("已封禁 203.0.113.5", StringComparison.Ordinal) &&
+                                     message.Contains("（curl/8）", StringComparison.Ordinal)) &&
+              history.Any(message => message.StartsWith("密钥错误：203.0.113.5，curl/8", StringComparison.Ordinal)),
+            "Failures and bans with full User-Agent are missing from the 登录 log.");
     }
 
     private static void VerifyClientAddress()
@@ -140,14 +141,81 @@ internal static class ApiAccessGuardVerification
 
         var signIns = logs.GetHistory(ApiAccessGuard.LogSource, 100).Select(entry => entry.Message)
             .Where(message => message.StartsWith("登录成功", StringComparison.Ordinal)).ToArray();
-        Check(signIns.Length == 4 && signIns.Count(message => message.EndsWith("（新设备）", StringComparison.Ordinal)) == 2,
-            "Polling within a session logged more than one sign-in, or a later session was not logged.");
+        Check(signIns.Length == 4 && signIns.Count(message => message.EndsWith("（新设备）", StringComparison.Ordinal)) == 2 &&
+              signIns.Any(message => message.Contains($"，{chrome}（新设备）", StringComparison.Ordinal)) &&
+              signIns.Any(message => message.Contains("，curl/8.7.1（新设备）", StringComparison.Ordinal)),
+            "Polling within a session logged more than one sign-in, or full User-Agent was not logged.");
 
-        // Known browser fingerprints survive a restart and another address change.
+        // Known direct API fingerprints survive a restart and another address change.
         var restarted = new ApiAccessGuard(new ApiHostConfig(), logs, devicesPath, notify, clock);
         await restarted.RecordSuccess(IPAddress.Parse("198.51.100.21"), chrome);
         Check(notices.Count == 2, "A device seen before the restart was reported as new.");
         Check(ApiAccessGuard.DescribeUserAgent(null) == "未知客户端", "A request without User-Agent is not described.");
+
+        // Browser Dashboard negotiation: fingerprint + host-issued device token survives IP jumps,
+        // Chrome version upgrades, and host restarts without re-alerting or spamming sign-in logs.
+        var browserNotices = new List<string>();
+        using var browserLogs = new HostLogHub();
+        var browserDevicesPath = Path.Combine(Path.GetDirectoryName(devicesPath)!, "browser-devices.json");
+        var browserGuard = new ApiAccessGuard(new ApiHostConfig(), browserLogs, browserDevicesPath,
+            (text, _) =>
+            {
+                browserNotices.Add(text);
+                return Task.CompletedTask;
+            }, clock);
+        const string fp1 = "fp1.0123456789abcdef0123456789abcdef01234567";
+        const string fp2 = "fp1.fedcba9876543210fedcba9876543210fedcba98";
+        const string chromeUpgraded = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/135.0 Safari/537.36";
+
+        var firstBrowser = browserGuard.RecordSuccess(IPAddress.Parse("203.0.113.10"), chrome, new(null, fp1));
+        await firstBrowser.Notification;
+        Check(!string.IsNullOrEmpty(firstBrowser.IssuedDeviceToken), "Browser client did not receive a device token.");
+        Check(browserNotices.Count == 1, "First browser sign-in did not send one new-device alert.");
+
+        // Concurrent request with same fingerprint before token is persisted gets the same token and no extra log/alert.
+        var concurrentBrowser = browserGuard.RecordSuccess(IPAddress.Parse("203.0.113.10"), chrome, new(null, fp1));
+        await concurrentBrowser.Notification;
+        Check(concurrentBrowser.IssuedDeviceToken == firstBrowser.IssuedDeviceToken && browserNotices.Count == 1,
+            "Concurrent first browser request should share the negotiated token without alerting again.");
+
+        // Rapid IP jumps within the same session using the negotiated token must not spam sign-in logs or alerts.
+        var ipJump1 = browserGuard.RecordSuccess(IPAddress.Parse("198.51.100.31"), chrome, new(firstBrowser.IssuedDeviceToken, fp1));
+        var ipJump2 = browserGuard.RecordSuccess(IPAddress.Parse("198.51.100.32"), chrome, new(firstBrowser.IssuedDeviceToken, fp1));
+        await ipJump1.Notification;
+        await ipJump2.Notification;
+        Check(ipJump1.IssuedDeviceToken is null && ipJump2.IssuedDeviceToken is null && browserNotices.Count == 1,
+            "Recognized browser device token should not re-issue a token or alert on IP jumps.");
+
+        var browserSignIns = browserLogs.GetHistory(ApiAccessGuard.LogSource, 100).Select(entry => entry.Message)
+            .Where(message => message.StartsWith("登录成功", StringComparison.Ordinal)).ToArray();
+        Check(browserSignIns.Length == 1 && browserSignIns[0].Contains(chrome, StringComparison.Ordinal),
+            "IP jumps within a negotiated browser session should not log duplicate sign-ins.");
+
+        // After restart, session gap, IP change, and Chrome minor version upgrade, the saved device token stays known.
+        clock.Advance(ApiAccessGuard.SessionGap + TimeSpan.FromMinutes(1));
+        var restartedBrowser = new ApiAccessGuard(new ApiHostConfig(), browserLogs, browserDevicesPath,
+            (text, _) =>
+            {
+                browserNotices.Add(text);
+                return Task.CompletedTask;
+            }, clock);
+        var nextSession = restartedBrowser.RecordSuccess(IPAddress.Parse("198.51.100.99"), chromeUpgraded,
+            new(firstBrowser.IssuedDeviceToken, fp1));
+        await nextSession.Notification;
+        Check(browserNotices.Count == 1 && nextSession.IssuedDeviceToken is null,
+            "Saved browser device token must stay trusted across restarts, IP changes, and UA updates.");
+
+        // A different browser profile (different fingerprint, no token) with the same UA is still flagged as new.
+        var otherBrowser = restartedBrowser.RecordSuccess(IPAddress.Parse("198.51.100.99"), chromeUpgraded, new(null, fp2));
+        await otherBrowser.Notification;
+        Check(browserNotices.Count == 2 && !string.IsNullOrEmpty(otherBrowser.IssuedDeviceToken),
+            "A different browser fingerprint with the same UA must still be reported as a new device.");
+
+        // Direct API call (no fingerprint/token) never receives a negotiated token.
+        var directApi = restartedBrowser.RecordSuccess(IPAddress.Parse("203.0.113.50"), "python-httpx/0.28", default);
+        await directApi.Notification;
+        Check(directApi.IssuedDeviceToken is null && browserNotices.Count == 3,
+            "Direct API clients must not receive a negotiated device token and must still alert when new.");
     }
 
     private static async Task VerifyHttpAsync()
@@ -181,6 +249,41 @@ internal static class ApiAccessGuardVerification
         await Expect(HttpStatusCode.Forbidden, "guard-test", "/api/v1/debug/self");
         guard.Unban(null);
         await Expect(HttpStatusCode.OK, "guard-test");
+
+        // HTTP device-token negotiation: direct API gets no device token; browser fingerprint receives one.
+        using (var directRequest = new HttpRequestMessage(HttpMethod.Get, "/api/v1/logs/sources"))
+        {
+            directRequest.Headers.Authorization = new("Bearer", "guard-test");
+            using var directResponse = await client.SendAsync(directRequest);
+            Check(directResponse.StatusCode == HttpStatusCode.OK &&
+                  !directResponse.Headers.Contains(ApiAccessGuard.DeviceTokenHeader),
+                "Direct API request should not receive a negotiated device token header.");
+        }
+
+        string negotiatedToken;
+        using (var browserRequest = new HttpRequestMessage(HttpMethod.Get, "/api/v1/logs/sources"))
+        {
+            browserRequest.Headers.Authorization = new("Bearer", "guard-test");
+            browserRequest.Headers.TryAddWithoutValidation(ApiAccessGuard.ClientFingerprintHeader,
+                "fp1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+            using var browserResponse = await client.SendAsync(browserRequest);
+            var issued = browserResponse.Headers.TryGetValues(ApiAccessGuard.DeviceTokenHeader, out var values)
+                ? values.SingleOrDefault()
+                : null;
+            Check(browserResponse.StatusCode == HttpStatusCode.OK && !string.IsNullOrEmpty(issued),
+                "Browser request with fingerprint did not receive X-ShiroBot-Device-Token.");
+            negotiatedToken = issued!;
+        }
+
+        using (var followupRequest = new HttpRequestMessage(HttpMethod.Get, "/api/v1/logs/sources"))
+        {
+            followupRequest.Headers.Authorization = new("Bearer", "guard-test");
+            followupRequest.Headers.TryAddWithoutValidation(ApiAccessGuard.DeviceTokenHeader, negotiatedToken);
+            using var followupResponse = await client.SendAsync(followupRequest);
+            Check(followupResponse.StatusCode == HttpStatusCode.OK &&
+                  !followupResponse.Headers.Contains(ApiAccessGuard.DeviceTokenHeader),
+                "Follow-up browser request with valid device token should not re-issue a token.");
+        }
         return;
 
         async Task Expect(HttpStatusCode status, string? key, string path = "/api/v1/logs/sources")

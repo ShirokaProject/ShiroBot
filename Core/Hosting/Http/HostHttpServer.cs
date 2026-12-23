@@ -39,7 +39,8 @@ internal sealed class HostHttpServer(
         builder.WebHost.UseUrls(listenUrls);
         builder.WebHost.ConfigureKestrel(settings => settings.Limits.MaxRequestBodySize = PackageUploads.MaxBytes);
         builder.Services.AddCors(cors => cors.AddPolicy(ApiCorsPolicyName,
-            policy => policy.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod()));
+            policy => policy.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod()
+                .WithExposedHeaders(ApiAccessGuard.DeviceTokenHeader, "Content-Disposition")));
         // These instances belong to the process, not to the nested HTTP host.
         builder.Services.AddSingleton(webHostContext);
         var app = builder.Build();
