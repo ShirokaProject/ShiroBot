@@ -82,7 +82,7 @@ internal sealed class ComponentAutoUpdater(
 
             try
             {
-                var update = await Updater.CheckGitHubPluginPackageUpdateAsync(plugin.GithubRepo!, plugin.Version,
+                var (update, native) = await Updater.CheckPluginFilesAsync(plugin.GithubRepo!, plugin.Version,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
                 if (update is null) continue;
                 if (report.SkipMajor("plugin:" + plugin.Name, "插件 " + plugin.Name, plugin.Version,
@@ -94,7 +94,7 @@ internal sealed class ComponentAutoUpdater(
                 }
 
                 var result = await PluginUpdateService.ApplyAsync(pluginManager, eventDispatcher, config.PluginRoutes,
-                        plugin.Name, update.AssetDownloadUrl, update.AssetName, update.LatestVersion, cancellationToken)
+                        plugin.Name, update.AssetDownloadUrl, update.AssetName, update.LatestVersion, cancellationToken, native)
                     .ConfigureAwait(false);
                 if (!result.PendingRestart)
                 {

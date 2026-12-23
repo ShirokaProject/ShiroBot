@@ -14,4 +14,6 @@ internal sealed record PluginProbeInfo(
     bool IsPluginSingleFile,
     IReadOnlyList<string> SharedAssemblies,
     IReadOnlyList<string> Dependencies,
-    int Priority = BotPluginAttribute.DefaultPriority);
+    int Priority = BotPluginAttribute.DefaultPriority,
+    IReadOnlyList<string>? Models = null,
+    bool DependencyOnly = false);

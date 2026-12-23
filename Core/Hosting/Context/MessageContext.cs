@@ -35,6 +35,7 @@ internal sealed class MessageContext(
         try
         {
             var result = await service.SendMessageAsync(channel, segments, cancellationToken).ConfigureAwait(false);
+            if (result.IsSuccess) MarkActiveDispatchHandled(channel);
             return result with
             {
                 Reference = result.IsSuccess && !string.IsNullOrWhiteSpace(result.MessageId)
@@ -108,6 +109,7 @@ internal sealed class MessageContext(
         try
         {
             var result = await service.SendMessageAsync(channel, message, cancellationToken).ConfigureAwait(false);
+            if (result.IsSuccess) MarkActiveDispatchHandled(channel);
             return result with
             {
                 Reference = result.IsSuccess && !string.IsNullOrWhiteSpace(result.MessageId)
@@ -124,11 +126,14 @@ internal sealed class MessageContext(
         }
     }
 
-    public Task<SentMessage> ReplyAsync(MessageEvent message, OutgoingMessage content,
+    public async Task<SentMessage> ReplyAsync(MessageEvent message, OutgoingMessage content,
         CancellationToken cancellationToken = default)
     {
-        return SendMessageAsync(message.Channel,
-            content with { ReplyTo = message.Reference, ReplyToInteraction = null }, cancellationToken);
+        var result = await SendMessageAsync(message.Channel,
+            content with { ReplyTo = message.Reference, ReplyToInteraction = null }, cancellationToken)
+            .ConfigureAwait(false);
+        if (result.IsSuccess) message.MarkHandled();
+        return result;
     }
 
     public Task<SentMessage> ReplyAsync(InteractionEvent interaction, OutgoingMessage content,
@@ -314,7 +319,17 @@ internal sealed class MessageContext(
     {
         ArgumentNullException.ThrowIfNull(message);
         using var scope = useMessageSource(message);
-        return await SendMessageAsync(message.Channel, segments, cancellationToken).ConfigureAwait(false);
+        var result = await SendMessageAsync(message.Channel, segments, cancellationToken).ConfigureAwait(false);
+        if (result.IsSuccess) message.MarkHandled();
+        return result;
+    }
+
+    private static void MarkActiveDispatchHandled(Channel targetChannel)
+    {
+        if (ActiveMessageDispatch.Current is { } incoming &&
+            incoming.Channel.Type == targetChannel.Type &&
+            string.Equals(incoming.Channel.Id, targetChannel.Id, StringComparison.Ordinal))
+            incoming.MarkHandled();
     }
 
     private static MessageEvent StampQuerySource(MessageEvent message, string platform, string? instanceId)
@@ -324,5 +339,31 @@ internal sealed class MessageContext(
             Platform = platform,
             InstanceId = instanceId ?? throw new InvalidOperationException("Message query has no source instance.")
         };
+    }
+}
+
+/// <summary>Tracks the incoming message currently being dispatched to a plugin so replies auto-mark it handled.</summary>
+internal static class ActiveMessageDispatch
+{
+    private static readonly AsyncLocal<MessageEvent?> CurrentMessage = new();
+
+    public static MessageEvent? Current => CurrentMessage.Value;
+
+    public static IDisposable Enter(MessageEvent message)
+    {
+        var previous = CurrentMessage.Value;
+        CurrentMessage.Value = message;
+        return new Scope(previous);
+    }
+
+    private sealed class Scope(MessageEvent? previous) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            CurrentMessage.Value = previous;
+        }
     }
 }

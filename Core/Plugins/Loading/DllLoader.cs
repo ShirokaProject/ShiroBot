@@ -63,9 +63,10 @@ public class DllLoader<T>
         if (_shared is not null) ContractReferencePreflight.Validate(dllPath, _shared);
         // The runtime can reuse a mapped image at the same path while an older ALC is alive.
         // Each plugin load needs a distinct binary path, including its private dependencies.
-        if (_shadowCopy) dllPath = CreateReloadShadow(Path.GetFullPath(dllPath));
+        var layout = _dependencyLayout;
+        if (_shadowCopy) dllPath = CreateReloadShadow(Path.GetFullPath(dllPath), out layout);
         LoadedAssemblyPath = Path.GetFullPath(dllPath);
-        _alc = new PluginAssemblyLoadContext(dllPath, _collectible, _shared, _dependencyLayout);
+        _alc = new PluginAssemblyLoadContext(dllPath, _collectible, _shared, layout);
         _alcWeakReference = new WeakReference(_alc);
 
         var assembly = _alc.LoadFromAssemblyPath(dllPath);
@@ -148,7 +149,7 @@ public class DllLoader<T>
         BeginUnload();
     }
 
-    private string CreateReloadShadow(string assemblyPath)
+    private string CreateReloadShadow(string assemblyPath, out PluginDependencyLayout layout)
     {
         var sourceRoot = Path.GetDirectoryName(assemblyPath)!;
         _shadowRoot = Path.Combine(Path.GetTempPath(), "ShiroBot", "plugin-reload", Guid.NewGuid().ToString("N"));
@@ -162,6 +163,10 @@ public class DllLoader<T>
                 File.Copy(source, target);
             }
 
+            // Loose DLLs in the shared plugins root must not pick up another plugin's native files.
+            layout = _dependencyLayout;
+            if (_shadowCleanupRoot is null || !sourceRoot.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(_shadowCleanupRoot)), StringComparison.OrdinalIgnoreCase))
+                layout = layout.WithBundledAssets(PluginNativeBundle.Read(sourceRoot, _shadowRoot));
             return Path.Combine(_shadowRoot, Path.GetFileName(assemblyPath));
         }
         catch
@@ -259,6 +264,7 @@ internal static class ReloadShadow
         return extension.Equals(".dll", StringComparison.OrdinalIgnoreCase) ||
                extension.Equals(".pdb", StringComparison.OrdinalIgnoreCase) ||
                extension.Equals(".so", StringComparison.OrdinalIgnoreCase) ||
+               (path.Contains(".so.", StringComparison.OrdinalIgnoreCase) && PluginNativeBundle.LibraryName().IsMatch(Path.GetFileName(path))) ||
                extension.Equals(".dylib", StringComparison.OrdinalIgnoreCase) ||
                path.EndsWith(".deps.json", StringComparison.OrdinalIgnoreCase) ||
                path.EndsWith(".runtimeconfig.json", StringComparison.OrdinalIgnoreCase);

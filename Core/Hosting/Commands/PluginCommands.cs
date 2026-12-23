@@ -67,7 +67,7 @@ internal sealed class PluginCommands(
         try
         {
             var result = await PluginUpdateService.InstallFromAssetAsync(pluginManager, eventDispatcher, routePolicy,
-                release.AssetUrl, release.AssetName, release.Sha256, null).ConfigureAwait(false);
+                release.AssetUrl, release.AssetName, release.Sha256, null, native: release.NativeAsset).ConfigureAwait(false);
             if (result.PendingRestart) runtimeState.RecommendRestart("plugin-update:" + id, result.Message);
             markets.RefreshInBackground();
             return result.Message;
@@ -90,7 +90,7 @@ internal sealed class PluginCommands(
         foreach (var plugin in plugins)
             try
             {
-                var update = await Updater.CheckGitHubPluginPackageUpdateAsync(plugin.GithubRepo!, plugin.Version);
+                var (update, native) = await Updater.CheckPluginFilesAsync(plugin.GithubRepo!, plugin.Version);
                 if (update is null)
                 {
                     builder.AppendLine($"{plugin.Name}: 已是最新版本 ({plugin.Version})");
@@ -111,7 +111,7 @@ internal sealed class PluginCommands(
                     update.ReleaseNotes,
                     update.AssetDownloadUrl,
                     plugin.AssemblyPath);
-                var id = await Updater.RequestPluginUpdateAsync(request);
+                var id = await Updater.RequestPluginFilesUpdateAsync(request, native);
 
                 builder.AppendLine(
                     $"{plugin.Name}: {update.CurrentVersion} -> {update.LatestVersion} ({update.AssetName})，更新任务 {id}");

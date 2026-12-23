@@ -35,6 +35,7 @@ public static class Program
         }
 
         if (AdapterManagementCommand.TryRun(args)) return;
+        if (DataMigrationCommand.TryRun(args)) return;
 
         await HostPowerControl.WaitForPredecessorAsync().ConfigureAwait(false);
         var lifetime = new HostLifetime();

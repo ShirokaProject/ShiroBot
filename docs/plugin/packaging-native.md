@@ -145,11 +145,34 @@ ShiroBot 发布以下 8 个运行平台。插件若声明支持全部宿主平�
 
 若某个依赖无法覆盖全部平台，应更换依赖、提供对应原生资产或实现可用的 managed 替代方案；仅支持部分平台的插件须在 README 和 Release 中明确列出支持的 RID，尤其说明是否支持 Alpine Docker。本文中的 SQLite 引用及清单仅演示机制，不代表所示版本已经验证覆盖全部 8 个平台。
 
-## 限制
+## 插件自带原生库
 
-::: warning 手动 native 文件
-直接用 `<None CopyToOutputDirectory>` 放进项目的 native DLL 没有 NuGet 包 ID、版本和 SHA512，当前不会生成可下载清单。需要把 native 文件制作成规范 NuGet 包。
-:::
+同一个插件可以从 NuGet 获取一部分依赖，同时携带自己的原生库。已写入 DLL 清单的 NuGet 依赖仍按上面的流程下载、校验和缓存。自带文件只在本插件的加载目录中使用，不写入共享缓存。请避免给同一个库提供多份同名文件。
+
+| 发布方式 | 文件布局 |
+| --- | --- |
+| 直接放入插件 ZIP | 主 DLL 旁放 `runtimes/<RID>/native/<库文件>` |
+| 在插件 ZIP 内附带 `native.zip` | `MyPlugin.dll` 和 `native.zip` 放在同一层 |
+| 在 GitHub Release 单独上传 `native.zip` | 同一个 Release 上传主 DLL 或插件 ZIP 和一个 `native.zip`。市场条目的 `assetPattern` 仍指向主包 |
+
+例如，同一份 `native.zip` 可以提供以下文件。
+
+```text
+win-x64/example.dll
+linux-x64/libexample.so
+linux-musl-x64/libexample.so
+osx-arm64/libexample.dylib
+```
+
+也可在 `native.zip` 中使用 `runtimes/<RID>/native/<库文件>`。使用小写 RID，库文件支持 `.dll`、`.so`、带版本号的 `.so.1` 和 `.dylib`。附件压缩前后均不得超过 100 MiB，最多 1,000 个条目。不要在插件 ZIP 内和 Release 上重复提供 `native.zip`。
+
+安装时，市场会给独立附件生成单独的 SHA-256 摘要。宿主检查附件与主包的仓库、发布版本和摘要，安装和回滚时将两者作为同一个插件包处理。手动上传时请将 `native.zip` 放进插件 ZIP。手动部署时请为插件建立独立目录，例如 `plugins/MyPlugin/`，并将附件放到主 DLL 旁。不要把附件放在多个插件共用的 `plugins/` 根目录。
+
+## 市场的系统标注
+
+市场静态读取 DLL 中的 NuGet 清单、插件 ZIP 的原生库目录和 `native.zip`，为含原生依赖的插件标注来源和适用 RID。可在 `list.json` 中用 `"native": { "rids": ["linux-x64", "osx-arm64"] }` 声明实际支持的系统和架构。多种来源同时存在时，所列系统需要能取得全部必需的库。请在目标系统上实际验证调用。
+
+## 首次加载
 
 ::: warning 首次联网
 包含延迟 native 依赖的插件首次加载需要访问包源。离线部署前应在目标 RID 上预热 `cache/native`（在联网的同平台宿主上加载一次插件，再复制该目录），或提供可访问的内部 NuGet flat-container 源。

@@ -202,16 +202,20 @@ ShiroBot 的插件市场读取 [awesome-shirobot](https://github.com/ShirokaProj
      "name": "HelloPlugin",
      "description": "回复群聊 ping 和私聊 hello 命令。",
      "category": "utility",
+     "models": [],
      "authors": [{ "name": "Your Name", "url": "https://github.com/YOUR_NAME" }],
      "repository": "https://github.com/YOUR_NAME/HelloPlugin",
-     "license": "NOASSERTION",
      "release": { "required": true, "assetPattern": "HelloPlugin.zip" },
      "deprecated": false
    }
    ```
 
-3. 把示例中的仓库、作者、兼容范围、许可证和资产名改成实际值。`id` 必须是唯一的小写 kebab-case；`assetPattern` 应在最新 Release 中只匹配一个已上传文件，推荐填写精确文件名。确认许可证时填写对应的 SPDX 标识；`NOASSERTION` 表示尚无法确认。
-4. 在 `awesome-shirobot` 仓库根目录运行 `node scripts/build-market.mjs --validate-only`（需要 Node.js 24），然后向 `main` 提交 PR，在说明中写明插件用途、兼容版本、许可证和 Release 资产名。
+3. 把示例中的仓库、作者和资产名改成实际值。`id` 必须是唯一的小写 kebab-case，`assetPattern` 应在最新 Release 中只匹配一个已上传文件，推荐填写精确文件名。市场会自动读取仓库许可证和发布 DLL 的兼容要求。
+4. 按插件用途选择市场分组。安装时仍会检查发布 DLL 的实际 ABI 依赖。
+   - 普通插件可填写 `models`。通用插件填 `[]`，只适用于部分平台时填平台短名数组，例如 `["QQ", "Telegram"]`。省略时市场根据发布 DLL 引用的平台程序集推断，已核验且只引用 SDK 的插件归为通用。
+   - 主要[为其他插件提供接口](/plugin/interop)的插件，例如 Playground，把示例中的 `"models": []` 换成 `"dependencyOnly": true`。这类插件单独列在「依赖插件」，不参与平台筛选。
+   - 依赖原生库时，按[原生依赖打包说明](/plugin/packaging-native)标注支持的系统和架构。聊天平台与宿主系统分别填写，原来的功能分类保留。
+5. 在 `awesome-shirobot` 仓库根目录运行 `node scripts/build-market.mjs --validate-only`（需要 Node.js 24 和 .NET 10），然后向 `main` 提交 PR，在说明中写明插件用途和 Release 资产名。
 
 PR 合并后，市场清单会自动刷新；宿主缓存约 24 小时，可在 Dashboard 中手动刷新市场。市场条目的 `id` 与 `BotPlugin` ID 可以不同；若希望市场准确识别已安装插件，建议在 `BotPlugin` 元数据中设置 `GithubRepo = "YOUR_NAME/HelloPlugin"`，与清单的仓库地址对应。完整规则见 [awesome-shirobot README](https://github.com/ShirokaProject/awesome-shirobot#贡献条目)。
 

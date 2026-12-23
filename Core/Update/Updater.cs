@@ -4,6 +4,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text.Json;
 using ShiroBot.Hosting.Context;
+using ShiroBot.Plugins.Loading;
 using ShiroBot.SDK.Plugin;
 
 namespace ShiroBot.Update;
@@ -16,7 +17,10 @@ public sealed record GitHubPluginPackage(
     string Body,
     string? AssetDownloadUrl,
     string? AssetName,
-    string? AssetType);
+    string? AssetType)
+{
+    internal PluginNativeAsset? NativeAsset { get; init; }
+}
 
 public static class Updater
 {
@@ -34,7 +38,7 @@ public static class Updater
     /// </summary>
     internal static Func<string, CancellationToken, Task>? HostUpdateApplier { get; set; }
 
-    internal static Func<PluginUpdateRequest, CancellationToken, Task>? PluginUpdateApplier { get; set; }
+    internal static Func<PluginUpdateRequest, PluginNativeAsset?, CancellationToken, Task>? PluginUpdateApplier { get; set; }
 
     internal static void Initialize(OwnerNotify notifyOwners, string? githubProxy = null)
     {
@@ -109,11 +113,20 @@ public static class Updater
         bool includePrerelease = false,
         CancellationToken cancellationToken = default)
     {
+        var (update, _) = await CheckPluginFilesAsync(repository, currentVersion, includePrerelease, cancellationToken)
+            .ConfigureAwait(false);
+        return update;
+    }
+
+    internal static async Task<(GitHubReleaseUpdate? Update, PluginNativeAsset? NativeAsset)> CheckPluginFilesAsync(
+        string repository, string currentVersion, bool includePrerelease = false,
+        CancellationToken cancellationToken = default)
+    {
         var package = await GetLatestPluginPackageAsync(repository, includePrerelease, cancellationToken)
             .ConfigureAwait(false);
-        if (package is null || !IsNewerVersion(package.Version, currentVersion)) return null;
+        if (package is null || !IsNewerVersion(package.Version, currentVersion)) return default;
 
-        return new GitHubReleaseUpdate(
+        return (new GitHubReleaseUpdate(
             package.Repository,
             NormalizeVersion(currentVersion),
             package.Version,
@@ -121,7 +134,7 @@ public static class Updater
             package.ReleaseUrl,
             package.Body,
             package.AssetDownloadUrl,
-            package.AssetName);
+            package.AssetName), package.NativeAsset);
     }
 
     public static async Task<GitHubPluginPackage?> GetLatestPluginPackageAsync(
@@ -136,7 +149,8 @@ public static class Updater
         if (release is null) return null;
 
         var asset =
-            release.Assets.FirstOrDefault(item => item.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            release.Assets.FirstOrDefault(item => item.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
+                                                   !PluginNativeBundle.IsArchive(item.Name))
             ?? release.Assets.FirstOrDefault(item => item.Name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase));
         if (asset is null)
             return new GitHubPluginPackage(
@@ -149,6 +163,8 @@ public static class Updater
                 null,
                 null);
 
+        var companions = release.Assets.Where(item => PluginNativeBundle.IsArchive(item.Name)).ToArray();
+        if (companions.Length > 1) throw new InvalidOperationException("Release 包含多个 native.zip。");
         return new GitHubPluginPackage(
             repository,
             NormalizeVersion(release.TagName),
@@ -157,7 +173,10 @@ public static class Updater
             release.Body,
             asset.DownloadUrl,
             asset.Name,
-            Path.GetExtension(asset.Name).TrimStart('.').ToLowerInvariant());
+            Path.GetExtension(asset.Name).TrimStart('.').ToLowerInvariant())
+        {
+            NativeAsset = companions is [var companion] ? new PluginNativeAsset(companion.DownloadUrl, companion.Digest) : null
+        };
     }
 
     public static async Task<string> RequestHostUpdateAsync(
@@ -190,16 +209,20 @@ public static class Updater
         return id;
     }
 
-    public static async Task<string> RequestPluginUpdateAsync(
+    public static Task<string> RequestPluginUpdateAsync(
         PluginUpdateRequest request,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        RequestPluginFilesUpdateAsync(request, null, cancellationToken);
+
+    internal static Task<string> RequestPluginFilesUpdateAsync(
+        PluginUpdateRequest request, PluginNativeAsset? native, CancellationToken cancellationToken = default)
     {
-        return await RequestPluginUpdateAsync(
+        return RequestPluginUpdateAsync(
             request,
             token => PluginUpdateApplier is { } apply
-                ? apply(request, token)
+                ? apply(request, native, token)
                 : throw new InvalidOperationException("插件更新服务尚未初始化。"),
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken);
     }
 
     internal static async Task<string> RequestPluginUpdateAsync(
@@ -584,7 +607,7 @@ public static class Updater
         {
             var name = asset.GetPropertyOrDefault("name");
             var downloadUrl = asset.GetPropertyOrDefault("browser_download_url");
-            if (!string.IsNullOrWhiteSpace(downloadUrl)) results.Add(new GitHubReleaseAsset(name, downloadUrl));
+            if (!string.IsNullOrWhiteSpace(downloadUrl)) results.Add(new GitHubReleaseAsset(name, downloadUrl, asset.GetPropertyOrDefault("digest")));
         }
 
         return results;
@@ -605,7 +628,7 @@ public static class Updater
         string Body,
         IReadOnlyList<GitHubReleaseAsset> Assets);
 
-    private sealed record GitHubReleaseAsset(string Name, string DownloadUrl);
+    private sealed record GitHubReleaseAsset(string Name, string DownloadUrl, string Digest);
 
     private sealed record PendingUpdateEntry(
         string Id,

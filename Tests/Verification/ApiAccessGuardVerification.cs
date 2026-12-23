@@ -122,21 +122,30 @@ internal static class ApiAccessGuardVerification
         await guard.RecordSuccess(Attacker, chrome);
         clock.Advance(TimeSpan.FromMinutes(5));
         await guard.RecordSuccess(Attacker, chrome);
-        Check(notices.Count == 1 && notices[0].Contains("203.0.113.5") && notices[0].Contains("Chrome · macOS"),
-            "A new device was not reported once with its address and browser.");
+        Check(notices.Count == 1 && notices[0].Contains("203.0.113.5") &&
+              notices[0].Contains($"UserAgent：{chrome}", StringComparison.Ordinal) &&
+              !notices[0].Contains("设备：", StringComparison.Ordinal),
+            "A new device was not reported once with its address and complete User-Agent.");
         clock.Advance(ApiAccessGuard.SessionGap + TimeSpan.FromMinutes(1));
         await guard.RecordSuccess(Attacker, chrome);
         await guard.RecordSuccess(Attacker, "curl/8.7.1");
-        Check(notices.Count == 2 && notices[1].Contains("curl"), "Another browser on the same address was not a new device.");
+        Check(notices.Count == 2 && notices[1].Contains("UserAgent：curl/8.7.1", StringComparison.Ordinal) &&
+              !notices[1].Contains("设备：", StringComparison.Ordinal),
+            "Another browser on the same address was not reported with its complete User-Agent.");
+
+        // Changing IP for the same browser starts a session and updates its address without another alert.
+        clock.Advance(ApiAccessGuard.SessionGap + TimeSpan.FromMinutes(1));
+        await guard.RecordSuccess(IPAddress.Parse("198.51.100.20"), chrome);
+        Check(notices.Count == 2, "A known browser was reported again after its IP changed.");
 
         var signIns = logs.GetHistory(ApiAccessGuard.LogSource, 100).Select(entry => entry.Message)
             .Where(message => message.StartsWith("登录成功", StringComparison.Ordinal)).ToArray();
-        Check(signIns.Length == 3 && signIns.Count(message => message.EndsWith("（新设备）", StringComparison.Ordinal)) == 2,
+        Check(signIns.Length == 4 && signIns.Count(message => message.EndsWith("（新设备）", StringComparison.Ordinal)) == 2,
             "Polling within a session logged more than one sign-in, or a later session was not logged.");
 
-        // Known devices survive a restart.
+        // Known browser fingerprints survive a restart and another address change.
         var restarted = new ApiAccessGuard(new ApiHostConfig(), logs, devicesPath, notify, clock);
-        await restarted.RecordSuccess(Attacker, chrome);
+        await restarted.RecordSuccess(IPAddress.Parse("198.51.100.21"), chrome);
         Check(notices.Count == 2, "A device seen before the restart was reported as new.");
         Check(ApiAccessGuard.DescribeUserAgent(null) == "未知客户端", "A request without User-Agent is not described.");
     }

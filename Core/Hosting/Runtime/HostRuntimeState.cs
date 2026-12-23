@@ -98,6 +98,14 @@ internal sealed class HostRuntimeState(DateTimeOffset startedAt)
         RecordEvent(message, "warning");
     }
 
+    public void ClearRestartRecommendation(string source)
+    {
+        lock (_lock)
+        {
+            _restartReasons.Remove(source);
+        }
+    }
+
     public object CreateRestartNotice(string? scope = null)
     {
         lock (_lock)

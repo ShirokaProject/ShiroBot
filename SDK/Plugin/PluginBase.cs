@@ -132,10 +132,11 @@ public abstract class PluginBase : IBotPlugin, IBotEventSubscriber
                 route => MarkIfCommand(message, route));
     }
 
-    // A matched command answers the message; an unconditional MapAll only observes it, e.g. for logging.
+    // Explicit commands (MapExact / MapPrefix) answer the message; MapAll / MapWhen / MapReply / MapMention
+    // only mark handled when the handler replies (tracked by the host) or explicitly calls MarkHandled().
     private static void MarkIfCommand(MessageEvent message, MessageRouteDescriptor route)
     {
-        if (route.MatchType != MessageRouteMatchType.All || route.Condition != MessageRouteCondition.None)
+        if (route.MatchType != MessageRouteMatchType.All)
             message.MarkHandled();
     }
 

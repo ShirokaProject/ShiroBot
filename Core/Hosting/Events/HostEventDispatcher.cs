@@ -1,4 +1,5 @@
 using ShiroBot.Configuration;
+using ShiroBot.Hosting.Context;
 using ShiroBot.Hosting.Logging;
 using ShiroBot.Hosting.Runtime;
 using ShiroBot.Plugins;
@@ -329,9 +330,18 @@ internal sealed class HostEventDispatcher(
         for (var i = 0; i < levels.Length; i++)
         {
             var level = levels[i];
-            if (level.Key > handledAbove) break;
+            if (level.Key > handledAbove)
+            {
+                var skipped = string.Join("、", levels[i..].SelectMany(remaining => remaining).Select(plugin => plugin.Name));
+                var handledBy = message.GetHandledBy();
+                var source = string.IsNullOrWhiteSpace(handledBy)
+                    ? $"优先级 {handledAbove}"
+                    : $"插件 {handledBy}（优先级 {handledAbove}）";
+                logHub.Record("system", "log", $"{eventName}已由{source}处理，跳过后续插件: {skipped}");
+                break;
+            }
 
-            var tasks = level.Select(plugin => DispatchToPluginAsync(plugin, handler => dispatch(plugin, handler)))
+            var tasks = level.Select(plugin => DispatchToPluginAsync(plugin, message, handler => dispatch(plugin, handler)))
                 .ToArray();
             running.AddRange(tasks);
             if (i == levels.Length - 1) break;
@@ -353,8 +363,13 @@ internal sealed class HostEventDispatcher(
         await Task.WhenAll(running).ConfigureAwait(false);
     }
 
-    private async Task DispatchToPluginAsync(LoadedPluginHandle plugin, Func<IBotEventSubscriber, Task> dispatch)
+    private async Task DispatchToPluginAsync(
+        LoadedPluginHandle plugin,
+        BotEvent message,
+        Func<IBotEventSubscriber, Task> dispatch)
     {
+        using var handlerScope = BotEventHandling.EnterHandlerScope(plugin.Name);
+        using var messageScope = message is MessageEvent incoming ? ActiveMessageDispatch.Enter(incoming) : null;
         try
         {
             await plugin.DispatchAsync(dispatch);

@@ -219,6 +219,11 @@ switch (args)
         await HostHttpLifecycleVerification.RunAsync();
         return;
     }
+    case ["--data-migration"]:
+    {
+        await DataMigrationVerification.RunAsync();
+        return;
+    }
     case ["--console-output"]:
     {
         await ConsoleOutputVerification.RunAsync();
@@ -288,6 +293,7 @@ await PluginPriorityVerification.RunAsync();
 await MessagePrefixVerification.RunAsync();
 HostEnvironmentVerification.Run();
 await HostHttpLifecycleVerification.RunAsync();
+await DataMigrationVerification.RunAsync();
 await HostStartupOrderVerification.RunAsync();
 await ConsoleOutputVerification.RunAsync();
 await LocalLogVerification.RunAsync();

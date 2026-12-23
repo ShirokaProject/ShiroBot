@@ -9,6 +9,7 @@ using ShiroBot.Packages;
 using ShiroBot.Plugins;
 using ShiroBot.Plugins.Loading;
 using ShiroBot.Plugins.Services;
+using ShiroBot.SDK.Adapter;
 using ShiroBot.SDK.Core;
 using ShiroBot.SDK.Models;
 using ShiroBot.SDK.Plugin;
@@ -111,7 +112,8 @@ internal static class PluginPriorityVerification
     private static async Task VerifyDispatchAsync(string root)
     {
         var logs = new HostLogHub();
-        var bot = new BotContext(null, [], [], new WebHostContext("http://127.0.0.1", false), logs);
+        var adapter = new RecordingAdapter();
+        var bot = new BotContext(adapter, [], [], new WebHostContext("http://127.0.0.1", false), logs);
         var dispatcher = new HostEventDispatcher(new Lock(), bot.ReplySubscriptions,
             new HostRuntimeState(DateTimeOffset.UtcNow), logs);
         var routes = new PluginRouteConfig();
@@ -121,15 +123,19 @@ internal static class PluginPriorityVerification
             new RecordingPlugin(received, "filter", filter: true));
         await RegisterAsync(dispatcher, bot, root, logs, routes, "command", 2,
             new RecordingPlugin(received, "command", "help"));
+        await RegisterAsync(dispatcher, bot, root, logs, routes, "when-silent", 2,
+            new MapWhenPlugin(received, "when-silent", reply: false));
+        await RegisterAsync(dispatcher, bot, root, logs, routes, "when-reply", 2,
+            new MapWhenPlugin(received, "when-reply", reply: true, trigger: "ping-when"));
         await RegisterAsync(dispatcher, bot, root, logs, routes, "logger", 2, new RecordingPlugin(received, "logger"));
         await RegisterAsync(dispatcher, bot, root, logs, routes, "ai", 10, new RecordingPlugin(received, "ai"));
         dispatcher.MarkInitialPluginsReady();
 
 
         // A matched command stops larger priorities; the same priority still sees the message.
-        Expect(await Send("help"), "command:help", "filter:help", "logger:help");
-        // Nothing handled it: the fallback answers, after every smaller priority finished.
-        Expect(await Send("hello"), "ai:hello", "filter:hello", "logger:hello");
+        Expect(await Send("help"), "command:help", "filter:help", "logger:help", "when-silent:help");
+        // MapWhen that matches and returns without replying must NOT swallow the message for fallback plugins.
+        Expect(await Send("hello"), "ai:hello", "filter:hello", "logger:hello", "when-silent:hello");
         lock (received)
         {
             if (received[^1] != "ai:hello")
@@ -137,26 +143,37 @@ internal static class PluginPriorityVerification
                                                     string.Join(",", received));
         }
 
+        // MapWhen that actually replies via Context.Message auto-marks handled and skips fallback plugins.
+        var replyMsg = Message("ping-when");
+        lock (received) received.Clear();
+        await dispatcher.PublishAsync(replyMsg);
+        lock (received)
+            Expect([.. received.Order(StringComparer.Ordinal)],
+                "filter:ping-when", "logger:ping-when", "when-reply:ping-when", "when-silent:ping-when");
+        if (!replyMsg.IsHandled() || replyMsg.GetHandledBy() != "when-reply")
+            throw new InvalidOperationException(
+                $"Expected MapWhen reply to mark handled by 'when-reply', got handled={replyMsg.IsHandled()} by={replyMsg.GetHandledBy()}.");
+
         // A filter that marks the message blocks everything after it.
         Expect(await Send("spam"), "filter:spam");
 
         // The owner's override replaces the declared priority and takes effect without re-registering.
         routes.Priorities = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["ai"] = 1 };
-        Expect(await Send("help"), "ai:help", "command:help", "filter:help", "logger:help");
+        Expect(await Send("help"), "ai:help", "command:help", "filter:help", "logger:help", "when-silent:help");
         routes.Priorities = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        Expect(await Send("help"), "command:help", "filter:help", "logger:help");
+        Expect(await Send("help"), "command:help", "filter:help", "logger:help", "when-silent:help");
 
         // A reply that answered a subscription reaches ordinary plugins but not fallbacks.
         var reference = new MessageReference("qq", Channel.Direct("owner"), "notice");
         using (bot.ReplySubscriptions.Subscribe("host", reference, TimeSpan.FromMinutes(1), _ => Task.CompletedTask,
                    false))
         {
-            Expect(await Send("确认", new QuoteSegment("notice")), "filter:确认", "logger:确认");
+            Expect(await Send("确认", new QuoteSegment("notice")), "filter:确认", "logger:确认", "when-silent:确认");
         }
 
-        Expect(await Send("确认", new QuoteSegment("notice")), "ai:确认", "filter:确认", "logger:确认");
+        Expect(await Send("确认", new QuoteSegment("notice")), "ai:确认", "filter:确认", "logger:确认", "when-silent:确认");
         Console.WriteLine(
-            "Plugin priority ordering, handled marks, owner overrides and reply handling verification passed.");
+            "Plugin priority ordering, MapWhen reply auto-handling, handled attribution, owner overrides and reply handling verification passed.");
 
         return;
 
@@ -273,5 +290,49 @@ internal static class PluginPriorityVerification
             Started.TrySetResult();
             await Release.Task;
         }
+    }
+
+    private sealed class MapWhenPlugin(
+        List<string> received,
+        string name,
+        bool reply,
+        string? trigger = null) : PluginBase
+    {
+        public override string Name => name;
+
+        protected override void ConfigureRoutes()
+        {
+            DirectCommands.MapWhen(
+                message => trigger is null || message.GetPlainText().Trim() == trigger,
+                async message =>
+                {
+                    lock (received) received.Add($"{name}:{message.GetPlainText().Trim()}");
+                    if (reply) await Context.Message.ReplyAsync(message, "handled");
+                });
+        }
+    }
+
+    private sealed class RecordingAdapter : IBotAdapter
+    {
+        public string Name => "recording";
+        public string Platform => "qq";
+        public IMessageService Message { get; } = new RecordingMessageService();
+        public IChannelService Channel => throw new NotSupportedException();
+        public IUserService User => throw new NotSupportedException();
+        public IEventService Event => throw new NotSupportedException();
+        public ShiroBot.SDK.Config.IConfigContext Config { get; set; } = null!;
+        public IConsoleLogger Logger { get; set; } = null!;
+        public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task StopAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+    }
+
+    private sealed class RecordingMessageService : IMessageService
+    {
+        public Task<SentMessage> SendMessageAsync(Channel channel, IReadOnlyList<MessageSegment> segments,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(new SentMessage("reply-1"));
+
+        public Task DeleteMessageAsync(Channel channel, string messageId, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
     }
 }

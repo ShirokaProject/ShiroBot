@@ -17,7 +17,7 @@ namespace ShiroBot.Hosting.Http;
 /// </summary>
 internal sealed class ApiAccessGuard
 {
-    internal const string LogSource = "login";
+    internal const string LogSource = HostLogHub.LogSourceKind.Login;
 
     // Requests of one client closer together than this are one sign-in, not one per poll.
     internal static readonly TimeSpan SessionGap = TimeSpan.FromMinutes(30);
@@ -120,33 +120,38 @@ internal sealed class ApiAccessGuard
     {
         var now = _clock.GetUtcNow();
         var device = DescribeUserAgent(userAgent);
-        var key = DeviceKey(address, userAgent);
+        var sessionKey = DeviceKey(address, userAgent);
+        var deviceKey = KnownDeviceKey(address, userAgent);
         bool newDevice;
         lock (_lock)
         {
             _failures.Remove(address);
-            if (_sessions.TryGetValue(key, out var last) && now - last < SessionGap)
+            if (_sessions.TryGetValue(sessionKey, out var last) && now - last < SessionGap)
             {
-                _sessions[key] = now;
+                _sessions[sessionKey] = now;
                 return Task.CompletedTask;
             }
 
-            _sessions[key] = now;
+            _sessions[sessionKey] = now;
             if (_sessions.Count > 1000)
                 foreach (var stale in _sessions.Where(pair => now - pair.Value >= SessionGap).Select(pair => pair.Key)
                              .ToArray())
                     _sessions.Remove(stale);
 
-            newDevice = !_knownDevices.ContainsKey(key);
-            _knownDevices[key] = new KnownDevice(address.ToString(), device,
-                newDevice ? now : _knownDevices[key].FirstSeen, now);
+            // Older versions keyed known devices by IP and User-Agent. Migrate that entry
+            // when this browser returns from the same address after upgrading.
+            if (!_knownDevices.TryGetValue(deviceKey, out var known) && deviceKey != sessionKey)
+                _knownDevices.Remove(sessionKey, out known);
+            newDevice = known is null;
+            _knownDevices[deviceKey] = new KnownDevice(address.ToString(), device,
+                known?.FirstSeen ?? now, now);
             SaveKnownDevices(now);
         }
 
         _logs.Record(LogSource, "info", $"登录成功：{address}，{device}{(newDevice ? "（新设备）" : "")}");
         if (!newDevice) return Task.CompletedTask;
         return NotifyAsync(
-            $"【ShiroBot 安全提醒】新设备登录了宿主 API\n时间：{now.ToLocalTime():yyyy-MM-dd HH:mm:ss}\nIP：{address}\n设备：{device}\n" +
+            $"【ShiroBot 安全提醒】新设备登录了宿主 API\n时间：{now.ToLocalTime():yyyy-MM-dd HH:mm:ss}\nIP：{address}\nUserAgent：{FormatUserAgent(userAgent)}\n" +
             "不是你本人的话，请在控制台执行 api token 更换 API 密钥。");
     }
 
@@ -194,11 +199,20 @@ internal sealed class ApiAccessGuard
                 _failures.Remove(address);
     }
 
-    // Only a hash of the address and browser is kept, not the raw User-Agent, as the key.
+    // Session throttling remains per IP and User-Agent.
     private static string DeviceKey(IPAddress address, string? userAgent)
     {
         var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(address + "\n" + (userAgent ?? string.Empty).Trim()));
         return Convert.ToHexStringLower(bytes, 0, 16);
+    }
+
+    // A browser User-Agent fingerprint survives IP changes. Unknown clients remain per-IP
+    // so requests without a User-Agent are not all treated as one device.
+    private static string KnownDeviceKey(IPAddress address, string? userAgent)
+    {
+        if (string.IsNullOrWhiteSpace(userAgent)) return DeviceKey(address, userAgent);
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(userAgent.Trim()));
+        return "ua:" + Convert.ToHexStringLower(bytes, 0, 16);
     }
 
     /// <summary>A short, readable description of a User-Agent, e.g. "Chrome · macOS".</summary>
@@ -227,6 +241,12 @@ internal sealed class ApiAccessGuard
         if (label is not null) return label;
         var trimmed = ua.Trim();
         return trimmed.Length <= 60 ? trimmed : trimmed[..60] + "…";
+    }
+
+    private static string FormatUserAgent(string? userAgent)
+    {
+        if (string.IsNullOrWhiteSpace(userAgent)) return "未知客户端";
+        return string.Concat(userAgent.Trim().Select(character => char.IsControl(character) ? ' ' : character));
     }
 
     internal static bool Matches(IPAddress address, IEnumerable<string> entries)

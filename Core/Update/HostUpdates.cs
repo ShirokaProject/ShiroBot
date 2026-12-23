@@ -55,13 +55,14 @@ internal sealed class HostUpdates(
         if (!result.Ok) throw new InvalidOperationException(result.Message);
     }
 
-    private async Task ApplyPluginUpdateAsync(PluginUpdateRequest request, CancellationToken cancellationToken)
+    private async Task ApplyPluginUpdateAsync(PluginUpdateRequest request, PluginNativeAsset? native,
+        CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.AssetDownloadUrl))
             throw new InvalidOperationException("插件更新缺少下载地址。");
         var assetName = Path.GetFileName(new Uri(request.AssetDownloadUrl).LocalPath);
         var result = await PluginUpdateService.ApplyAsync(plugins, events, config.Core.PluginRoutes,
-            request.PluginName, request.AssetDownloadUrl, assetName, request.LatestVersion, cancellationToken)
+            request.PluginName, request.AssetDownloadUrl, assetName, request.LatestVersion, cancellationToken, native)
             .ConfigureAwait(false);
         BotLog.Info(result.Message);
     }

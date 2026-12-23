@@ -287,6 +287,7 @@ internal sealed class PluginInstallEndpoints(
 
             assetDownloadUrl = packageInfo.AssetDownloadUrl;
             assetName = packageInfo.AssetName;
+            request = request with { NativeAsset = packageInfo.NativeAsset };
             repository = packageInfo.Repository;
             releaseName = packageInfo.ReleaseName;
             releaseVersion = packageInfo.Version;
@@ -301,14 +302,8 @@ internal sealed class PluginInstallEndpoints(
         {
             var safeAssetName = Path.GetFileName(assetName);
             var packagePath = Path.Combine(uploadRoot, safeAssetName);
-            await Updater.DownloadFileAsync(
-                assetDownloadUrl,
-                packagePath,
-                token,
-                MaxBytes,
-                hasAssetUrl ? request.AssetSha256 : null).ConfigureAwait(false);
-
-            var package = PreparePluginUploadPackage(pluginManager, packagePath);
+            var package = await DownloadPluginPackageAsync(pluginManager, assetDownloadUrl, packagePath,
+                hasAssetUrl ? request.AssetSha256 : null, request.NativeAsset, token).ConfigureAwait(false);
             var installed = FindInstalledPlugin(pluginManager, package.Info.Id);
             ScheduleCleanup(uploadRoot);
 
@@ -383,7 +378,9 @@ internal sealed class PluginInstallEndpoints(
             author = string.IsNullOrWhiteSpace(info.Author) ? "Unknown" : info.Author,
             repo = info.GithubRepo,
             description = info.Description ?? string.Empty,
-            category = info.Category.ToString()
+            category = info.Category.ToString(),
+            models = info.Models,
+            dependency_only = info.DependencyOnly
         };
     }
 }

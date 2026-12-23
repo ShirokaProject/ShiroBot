@@ -18,6 +18,7 @@ internal static class HostCommandServices
         services.AddSingleton<CommandMarkets>();
         services.AddSingleton<PluginCommands>();
         services.AddSingleton<AdapterCommands>();
+        services.AddSingleton<DataMigrationConsoleCommands>();
         services.AddSingleton<HostCommandHandler>();
         return services;
     }
@@ -26,6 +27,7 @@ internal static class HostCommandServices
 internal sealed class HostCommandHandler(
     PluginCommands plugins,
     AdapterCommands adapters,
+    DataMigrationConsoleCommands dataMigration,
     CommandMarkets markets,
     CoreConfig coreConfig,
     ConfigManager configManager,
@@ -36,6 +38,8 @@ internal sealed class HostCommandHandler(
     [
         new("plugin", "插件: list|market|refresh|install|load|unload|update|actions|action"),
         new("adapter", "适配器: list|market|refresh|install|create|start|stop|reload|config|remove|actions|action"),
+        new("export", "导出程序数据: [输出路径] [--no-config] [--no-adapters] [--no-plugins]"),
+        new("import", "导入程序数据: <迁移包.zip> [--replace|--merge] [--preserve-api] [--no-restart] | status | cancel"),
         new("update", "检查或更新主程序"),
         new("restart", "重启程序"),
         new("api", "API 鉴权: token|bans|unban"),
@@ -98,6 +102,20 @@ internal sealed class HostCommandHandler(
                         case "adapter":
                             Print(adapters.HandleAsync(splitInput).GetAwaiter().GetResult());
                             break;
+                        case "export":
+                        {
+                            var tokens = DataMigrationCommand.SplitCommandLine(input);
+                            Print(dataMigration.HandleExport(tokens[1..]).Message);
+                            break;
+                        }
+                        case "import":
+                        {
+                            var tokens = DataMigrationCommand.SplitCommandLine(input);
+                            var outcome = dataMigration.HandleImport(tokens[1..]);
+                            Print(outcome.Message);
+                            if (outcome.ExitConsoleLoop) return;
+                            break;
+                        }
                         case "restart":
                         {
                             var result = powerControl.Restart();
@@ -256,6 +274,7 @@ internal sealed class HostCommandHandler(
         var options = new List<CH.ConsoleCommandOption>(ConsoleCommands);
         options.AddRange(plugins.BuildCompletions());
         options.AddRange(adapters.BuildCompletions());
+        options.AddRange(dataMigration.BuildCompletions());
         options.AddRange(PendingUpdateCommand.BuildCompletions(UpdateTarget.Host, "update"));
         options.Add(new CH.ConsoleCommandOption("api token", "生成新的 API 密钥"));
         return options;

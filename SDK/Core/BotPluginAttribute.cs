@@ -25,6 +25,20 @@ public sealed class BotPluginAttribute(string id) : Attribute
     public string? SharedAssemblies { get; init; }
 
     /// <summary>
+    ///     Platforms this plugin supports for discovery: an empty array (<c>[]</c>) declares a general plugin that
+    ///     works on all platforms (even when referencing a Model assembly for optional extensions), platform short
+    ///     names such as <c>["QQ"]</c> or <c>["QQ", "Telegram"]</c> limit it to those platforms, and
+    ///     <see langword="null" /> leaves it undeclared so catalogs fall back to assembly reference inference.
+    /// </summary>
+    public string[]? Models { get; init; }
+
+    /// <summary>
+    ///     When <see langword="true" />, this plugin mainly provides services for other plugins (such as Playground)
+    ///     and is grouped separately from platform plugins in catalogs.
+    /// </summary>
+    public bool DependencyOnly { get; init; }
+
+    /// <summary>
     ///     Semicolon-separated plugin IDs that must be loaded before this plugin.
     /// </summary>
     public string? Dependencies { get; init; }

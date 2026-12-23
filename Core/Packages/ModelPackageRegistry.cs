@@ -65,7 +65,7 @@ internal sealed class ModelPackageRegistry(SharedAssemblyResolver sharedAssembli
             if (installedVersion < minimumVersion)
                 throw new InvalidOperationException(
                     $"无法加载 {Path.GetFileName(assemblyPath)}：需要 {requirement.PackageId} >= {minimumVersion}，" +
-                    $"当前安装版本为 {installedVersion}。");
+                    $"当前宿主内置版本为 {installedVersion}，请更新 ShiroBot。");
         }
     }
 

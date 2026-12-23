@@ -4,6 +4,7 @@ using ShiroBot.Components.Updates;
 using ShiroBot.Configuration;
 using ShiroBot.Hosting.Events;
 using ShiroBot.Plugins;
+using ShiroBot.Plugins.Loading;
 
 namespace ShiroBot.Update;
 
@@ -27,12 +28,12 @@ internal static class PluginUpdateService
     internal static Task<PluginUpdateResult> ApplyAsync(
         PluginManager pluginManager, HostEventDispatcher eventDispatcher, PluginRouteConfig routePolicy,
         string id, string assetUrl, string assetName, string latestVersion,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, PluginNativeAsset? native = null)
     {
         return FindInstalledPath(pluginManager, id) is null
             ? throw new InvalidOperationException($"未找到已安装插件: {id}")
             : InstallFromAssetAsync(pluginManager, eventDispatcher, routePolicy, assetUrl, assetName, null, id,
-                cancellationToken);
+                cancellationToken, native);
     }
 
     /// <summary>
@@ -40,6 +41,7 @@ internal static class PluginUpdateService
     ///     Shared by the console's market install, plugin updates and automatic updates. A replacement that cannot be
     ///     made while the old version runs is staged for the next restart.
     /// </summary>
+    /// <param name="native">Optional native.zip from the same release.</param>
     /// <param name="sha256">Hex digest the download must match, as published by the plugin market.</param>
     /// <param name="expectedId">When set, a package for any other plugin is refused.</param>
     /// <param name="pluginManager">Host plugin registry and loader.</param>
@@ -51,16 +53,15 @@ internal static class PluginUpdateService
     internal static async Task<PluginUpdateResult> InstallFromAssetAsync(
         PluginManager pluginManager, HostEventDispatcher eventDispatcher, PluginRouteConfig routePolicy,
         string assetUrl, string assetName, string? sha256, string? expectedId,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, PluginNativeAsset? native = null)
     {
         var uploadRoot = Path.Combine(Path.GetTempPath(), "ShiroBot", "plugin_updates", Guid.NewGuid().ToString("N"));
         try
         {
             Directory.CreateDirectory(uploadRoot);
             var packagePath = Path.Combine(uploadRoot, Path.GetFileName(assetName));
-            await Updater.DownloadFileAsync(assetUrl, packagePath, cancellationToken, MaxPluginUploadBytes, sha256)
-                .ConfigureAwait(false);
-            var package = PreparePluginUploadPackage(pluginManager, packagePath);
+            var package = await DownloadPluginPackageAsync(pluginManager, assetUrl, packagePath, sha256, native,
+                cancellationToken).ConfigureAwait(false);
             return await InstallPackageAsync(pluginManager, eventDispatcher, routePolicy, package, expectedId,
                 cancellationToken).ConfigureAwait(false);
         }
@@ -288,21 +289,46 @@ internal static class PluginUpdateService
         }
     }
 
+    private static string AttachmentPath(string root) => Path.Combine(root, "attachment", PluginNativeBundle.FileName);
+
+    internal static async Task<PluginUploadPackage> DownloadPluginPackageAsync(
+        PluginManager plugins, string assetUrl, string packagePath, string? sha256, PluginNativeAsset? native,
+        CancellationToken cancellationToken)
+    {
+        var digest = native?.Validate(assetUrl);
+        await Updater.DownloadFileAsync(assetUrl, packagePath, cancellationToken, MaxPluginUploadBytes, sha256)
+            .ConfigureAwait(false);
+        if (native is not null)
+        {
+            var attachment = AttachmentPath(Path.GetDirectoryName(packagePath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(attachment)!);
+            await Updater.DownloadFileAsync(native.Url, attachment, cancellationToken, MaxPluginUploadBytes, digest)
+                .ConfigureAwait(false);
+        }
+        return PreparePluginUploadPackage(plugins, packagePath);
+    }
+
     internal static PluginUploadPackage PreparePluginUploadPackage(PluginManager pluginManager, string packagePath)
     {
+        if (PluginNativeBundle.IsArchive(Path.GetFileName(packagePath)))
+            throw new InvalidOperationException("native.zip 是原生依赖附件，不能作为插件主包安装。");
+        var uploadRoot = Path.GetDirectoryName(packagePath)!;
+        var attachment = AttachmentPath(uploadRoot);
+        if (!File.Exists(attachment)) attachment = null;
         var extension = Path.GetExtension(packagePath);
         if (extension.Equals(".dll", StringComparison.OrdinalIgnoreCase))
         {
             var info = pluginManager.TryProbePluginInfoFile(packagePath)
                        ?? throw new InvalidOperationException("未找到 BotPluginAttribute，文件不是有效插件。");
             pluginManager.ValidateInstallCompatibility(packagePath);
-            return new PluginUploadPackage(Path.GetDirectoryName(packagePath)!, packagePath, "dll", info);
+            if (attachment is not null) PluginNativeBundle.Validate(uploadRoot, attachment);
+            return new PluginUploadPackage(uploadRoot, packagePath, "dll", info, attachment);
         }
 
         if (!extension.Equals(".zip", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("只支持上传 .dll 或 .zip 插件。");
 
-        var extractRoot = Path.Combine(Path.GetDirectoryName(packagePath)!, "extract");
+        var extractRoot = Path.Combine(uploadRoot, "extract");
         Directory.CreateDirectory(extractRoot);
         ExtractZipSafely(packagePath, extractRoot);
 
@@ -315,8 +341,7 @@ internal static class PluginUpdateService
         {
             0 => throw new InvalidOperationException("压缩包中未找到有效插件 DLL。"),
             > 1 => throw new InvalidOperationException("压缩包中包含多个插件入口 DLL，请一次只上传一个插件。"),
-            _ => new PluginUploadPackage(Path.GetDirectoryName(packagePath)!, pluginDlls[0].Path, "zip",
-                pluginDlls[0].Info!)
+            _ => new PluginUploadPackage(uploadRoot, pluginDlls[0].Path, "zip", pluginDlls[0].Info!, attachment)
         };
         var sourceRoot = GetZipInstallSourceRoot(package.RootPath, package.EntryAssemblyPath);
         var relativeEntry = Path.GetRelativePath(sourceRoot, package.EntryAssemblyPath);
@@ -325,6 +350,7 @@ internal static class PluginUpdateService
             throw new InvalidOperationException("压缩包的插件入口 DLL 必须位于包根目录或唯一的顶层文件夹中。");
 
         pluginManager.ValidateInstallCompatibility(package.EntryAssemblyPath);
+        PluginNativeBundle.Validate(sourceRoot, attachment);
         return package;
     }
 
@@ -450,7 +476,7 @@ internal static class PluginUpdateService
         Directory.CreateDirectory(pluginRootPath);
         var targetRoot = targetRootOverride ?? GetPluginInstallDirectory(pluginRootPath, package.Info.Id);
         pluginManager.SuppressWatcherPath(targetRoot);
-        if (package.Type.Equals("dll", StringComparison.OrdinalIgnoreCase))
+        if (package.Type == "dll" && package.Attachment is null)
         {
             Directory.CreateDirectory(targetRoot);
             var targetPath = Path.Combine(targetRoot, Path.GetFileName(package.EntryAssemblyPath));
@@ -465,11 +491,21 @@ internal static class PluginUpdateService
             return targetPath;
         }
 
-        var sourceRoot = GetZipInstallSourceRoot(package.RootPath, package.EntryAssemblyPath);
+        // Stage both files together so replacement, rollback and removal use one package manifest.
+        var sourceRoot = package.Type == "dll"
+            ? Path.Combine(package.RootPath, "extract")
+            : GetZipInstallSourceRoot(package.RootPath, package.EntryAssemblyPath);
+        if (package.Type == "dll")
+        {
+            Directory.CreateDirectory(sourceRoot);
+            File.Copy(package.EntryAssemblyPath, Path.Combine(sourceRoot, Path.GetFileName(package.EntryAssemblyPath)));
+        }
+        if (package.Attachment is not null)
+            File.Copy(package.Attachment, Path.Combine(sourceRoot, PluginNativeBundle.FileName));
         StagedComponentUpdates.ApplyPackage(sourceRoot, targetRoot);
         // Restart the window so it is measured from the last write, not the first.
         pluginManager.SuppressWatcherPath(targetRoot);
-        return Path.Combine(targetRoot, Path.GetRelativePath(sourceRoot, package.EntryAssemblyPath));
+        return Path.Combine(targetRoot, Path.GetFileName(package.EntryAssemblyPath));
     }
 
     private static string GetPluginInstallDirectory(string pluginRootPath, string pluginId)
@@ -536,7 +572,8 @@ internal static class PluginUpdateService
         string RootPath,
         string EntryAssemblyPath,
         string Type,
-        PluginProbeInfo Info);
+        PluginProbeInfo Info,
+        string? Attachment = null);
 
     /// <param name="AssemblyRetained">The update went live, but the replaced version's assembly is still referenced.</param>
     internal sealed record PluginUpdateResult(

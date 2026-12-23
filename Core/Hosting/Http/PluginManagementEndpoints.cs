@@ -218,7 +218,7 @@ internal sealed class PluginManagementEndpoints(
 
         try
         {
-            var update = await Updater.CheckGitHubPluginPackageUpdateAsync(
+            var (update, native) = await Updater.CheckPluginFilesAsync(
                 plugin.GithubRepo,
                 plugin.Version,
                 cancellationToken: context.RequestAborted).ConfigureAwait(false);
@@ -231,7 +231,7 @@ internal sealed class PluginManagementEndpoints(
 
             var result = await PluginUpdateService.ApplyAsync(pluginManager, eventDispatcher, routePolicy,
                 plugin.Name, update.AssetDownloadUrl, update.AssetName, update.LatestVersion,
-                context.RequestAborted).ConfigureAwait(false);
+                context.RequestAborted, native).ConfigureAwait(false);
             if (result.PendingRestart)
                 runtimeState.RecommendRestart("plugin-update:" + plugin.Name, result.Message);
             return Results.Ok(new

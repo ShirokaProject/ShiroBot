@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
@@ -90,9 +91,28 @@ internal static class PluginMetadataReader
             SharedAssemblies: SplitList(Text(nameof(BotPluginAttribute.SharedAssemblies))),
             Dependencies: SplitList(Text(nameof(BotPluginAttribute.Dependencies))),
             Priority: Read(nameof(BotPluginAttribute.Priority), SerializationTypeCode.Int32) is int priority
-                ? priority : BotPluginAttribute.DefaultPriority);
+                ? priority : BotPluginAttribute.DefaultPriority,
+            Models: ReadModels(nameof(BotPluginAttribute.Models)),
+            DependencyOnly: Read(nameof(BotPluginAttribute.DependencyOnly), SerializationTypeCode.Boolean) is true);
 
         string? Text(string name) => Read(name, SerializationTypeCode.String) as string;
+
+        IReadOnlyList<string>? ReadModels(string name)
+        {
+            if (Read(name, SerializationTypeCode.SZArray) is not
+                ImmutableArray<CustomAttributeTypedArgument<MetadataAttributeType>> items || items.IsDefault)
+                return null;
+            var models = new List<string>(items.Length);
+            foreach (var item in items)
+            {
+                if (item.Value is not string raw) return null;
+                var trimmed = raw.Trim();
+                if (!IsValidModelName(trimmed)) return null;
+                if (!models.Contains(trimmed, StringComparer.OrdinalIgnoreCase)) models.Add(trimmed);
+            }
+
+            return models;
+        }
 
         // Most plugins declare only a few properties. Avoid a dictionary and ignore unknown SDK additions.
         object? Read(string name, SerializationTypeCode kind)
@@ -105,6 +125,18 @@ internal static class PluginMetadataReader
 
             return null;
         }
+    }
+
+    private static bool IsValidModelName(string value)
+    {
+        if (value.Length == 0 || !char.IsAsciiLetter(value[0])) return false;
+        for (var i = 1; i < value.Length; i++)
+        {
+            var ch = value[i];
+            if (!char.IsAsciiLetterOrDigit(ch) && ch is not ('_' or '-')) return false;
+        }
+
+        return true;
     }
 
     private static string[] SplitList(string? value) =>

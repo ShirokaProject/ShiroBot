@@ -28,6 +28,9 @@ internal sealed class PluginDependencyLayout
 
     public static PluginDependencyLayout Empty { get; } = new([]);
 
+    internal PluginDependencyLayout WithBundledAssets(IReadOnlyList<string> files) =>
+        files.Count == 0 ? this : new PluginDependencyLayout(_nativeAssets.Values.Concat(files));
+
     public string? ResolveNativeAsset(string unmanagedDllName)
     {
         if (_nativeAssets.TryGetValue(unmanagedDllName, out var exactPath)) return exactPath;
@@ -145,7 +148,7 @@ internal static class PluginRuntimeDependencyManager
         return [];
     }
 
-    private static IEnumerable<string> EnumerateRidCandidates(string runtimeIdentifier)
+    internal static IEnumerable<string> EnumerateRidCandidates(string runtimeIdentifier)
     {
         yield return runtimeIdentifier;
 

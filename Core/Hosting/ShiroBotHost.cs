@@ -6,6 +6,7 @@ using ShiroBot.Hosting.Commands;
 using ShiroBot.Hosting.Context;
 using ShiroBot.Hosting.Files;
 using ShiroBot.Hosting.Logging;
+using ShiroBot.Hosting.Migration;
 using ShiroBot.Hosting.Runtime;
 using ShiroBot.Hosting.Startup;
 using ShiroBot.Integrations.Avalonia;
@@ -34,6 +35,7 @@ internal sealed class ShiroBotHost(HostLifetime lifetime, HostLogHub logs) : IAs
         RuntimeVersionBaseline.ReportIfOlder();
 
         _temporaryFiles = new TemporaryFileManager(Path.Combine(HostPaths.Root, "cache"));
+        ApplyPendingDataImport(options);
         var config = await HostConfiguration.LoadAsync(HostPaths.Root, options.ConfigPath, logs).ConfigureAwait(false);
         if (config is null) return;
 
@@ -78,6 +80,26 @@ internal sealed class ShiroBotHost(HostLifetime lifetime, HostLogHub logs) : IAs
         _plugins.StartLoading();
         if (await lifetime.ShutdownRequested.ConfigureAwait(false) == ShutdownReason.StopRequested)
             CH.Info("收到进程停止信号，正在安全退出...");
+    }
+
+    private static void ApplyPendingDataImport(HostOptions options)
+    {
+        var paths = DataMigrationPaths.Resolve(HostPaths.Root, options.ConfigPath, null, options.PluginDirectory);
+        var outcome = DataMigrationService.ApplyPendingImport(paths);
+        if (!outcome.Found) return;
+
+        if (outcome.Applied && outcome.Result is { } result)
+        {
+            CH.Success(
+                $"已应用暂存的数据迁移包（模式: {DataMigrationService.FormatMode(result.Mode)}，共写入 {result.TotalFilesApplied} 个文件）" +
+                (result.PreserveApiConfig ? "，已保留本机 [api] 配置。" : "。"));
+        }
+        else
+        {
+            CH.Error("应用暂存的数据迁移包失败，已回滚原有文件: " + outcome.Error);
+            if (!string.IsNullOrWhiteSpace(outcome.QuarantinedPath))
+                CH.Warning("失败的迁移暂存目录已移至: " + outcome.QuarantinedPath);
+        }
     }
 
     private static void ReportApi(ApiHostConfig api)

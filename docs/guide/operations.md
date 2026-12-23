@@ -45,6 +45,10 @@ Dashboard 通过 `GET /api/v1/logs/stream` 接收 SSE（`text/event-stream`）�
 
 本地日志默认开启，保留 3 个自然日，可在 Dashboard 日志配置中修改。文件写入使用缓冲，每 250 毫秒刷新；读取历史、切换配置和正常释放日志服务时也会刷新。异常退出时，尚未刷新的日志可能丢失。历史文件扫描在发布锁外进行，不阻塞新日志入队。
 
+API 登录成功、密钥错误和封禁记录单独写入 `logs/api-login-YYYYMMDD.jsonl`，当天达到 8 MiB 后才从 `-000001` 开始分段。其他日志仍写入 `logs/shirobot-YYYYMMDD-000000.jsonl`。两类文件按天保存，沿用同一套本地保存开关和保留天数。关闭本地保存后，登录记录也只保留在内存中。
+
+「运行日志 → API 登录」单独读取最近 1000 条登录记录，包含保留期内旧版混合日志里的登录记录。「全部来源」仍按时间合并展示。升级时不会改写已有日志文件。
+
 ## 热加载与热卸载
 
 把插件 DLL 放入插件目录后，可以执行：
@@ -76,6 +80,10 @@ Dashboard 的插件 actions 也使用同一套 active-dispatch 计数。执行�
 ## 插件市场
 
 `GET /api/v1/plugin-market/plugins` 从 awesome-shirobot 的 `marketplace.v1.json` 获取列表，并为每项增加 `installed`。缓存同时保存在内存和宿主 `cache/plugin-marketplace.v1.json`，有效期约 24 小时；远端失败时使用 last-known-good，不会影响宿主启动。
+
+Dashboard 可按「适用平台」筛选插件。选择具体平台时会包含通用插件，也可以单独查看「通用插件」。插件简介下方会列出适用平台，无法判断时显示「待确认」。市场优先使用条目的 [`models` 声明](/plugin/#上架插件市场)，旧目录根据发布 DLL 的引用推断。详情中的「兼容要求」列出安装所需的实际依赖，通用插件也可能因扩展功能依赖某个平台的程序集。
+
+在「插件 → 发现 → 依赖插件」中可以找到专门为其他插件提供接口的组件，例如 Playground。它们由市场条目中的 `dependencyOnly` 标记单独分组，按需安装和启用，不计入通用插件或各平台的数量。
 
 `POST /api/v1/plugins/install/github` 接受 `repository`，也接受市场提供的 `assetUrl` / `assetName` / `assetSha256`。市场安装会校验 URL 确实属于对应仓库的 GitHub Release、限制下载为 100 MiB、校验 SHA-256，并限制 ZIP 条目数和解压后总大小。两种方式都会先生成 upload preview，再调用原有 confirm 接口安装；`includePrerelease=true` 会从 GitHub releases 列表中包含预发布版本。
 

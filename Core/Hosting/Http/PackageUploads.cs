@@ -1,3 +1,5 @@
+using ShiroBot.Update;
+
 namespace ShiroBot.Hosting.Http;
 
 /// <summary>Shared upload limits, staging paths and release asset checks for plugins and adapters.</summary>
@@ -8,6 +10,7 @@ internal static class PackageUploads
 
     public static string GetPluginUploadRoot(string uploadId) => GetRoot("plugin_uploads", uploadId);
     public static string GetAdapterUploadRoot(string uploadId) => GetRoot("adapter_uploads", uploadId);
+    public static string GetDataImportUploadRoot(string uploadId) => GetRoot("data_imports", uploadId);
 
     private static string GetRoot(string directory, string uploadId)
     {
@@ -116,4 +119,5 @@ internal sealed record GitHubInstallRequest(
     bool IncludePrerelease = false,
     string? AssetUrl = null,
     string? AssetName = null,
-    string? AssetSha256 = null);
+    string? AssetSha256 = null,
+    PluginNativeAsset? NativeAsset = null);

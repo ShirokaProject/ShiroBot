@@ -14,7 +14,7 @@ public sealed class NotificationConfig
     [ConfigField("适配器自动更新的结果，以及需要重启才能完成的适配器更新。", Label = "适配器更新", Default = "true", Order = 30)]
     public bool AdapterUpdates { get; set; } = true;
 
-    [ConfigField("从没登录过的设备（IP 与浏览器组合）用 API 密钥登录 Dashboard 或调用 API 时通知。", Label = "新设备登录", Default = "true", Order = 40)]
+    [ConfigField("从没见过的浏览器 User-Agent 使用 API 密钥登录 Dashboard 或调用 API 时通知；IP 变化不会重复提醒。", Label = "新设备登录", Default = "true", Order = 40)]
     public bool NewLogins { get; set; } = true;
 
     public bool SameAs(NotificationConfig other)

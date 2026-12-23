@@ -20,6 +20,7 @@ internal static class HostHttpServices
 
         services.AddSingleton<IHostApiEndpoints, SecurityEndpoints>();
         services.AddSingleton<IHostApiEndpoints, SystemEndpoints>();
+        services.AddSingleton<IHostApiEndpoints, DataMigrationEndpoints>();
         services.AddSingleton<IHostApiEndpoints, CoreConfigEndpoints>();
         services.AddSingleton<IHostApiEndpoints, ComponentConfigEndpoints>();
         services.AddSingleton<IHostApiEndpoints, PluginCatalogEndpoints>();
