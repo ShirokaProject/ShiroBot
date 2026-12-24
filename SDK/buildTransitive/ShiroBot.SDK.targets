@@ -34,7 +34,7 @@
 
   <PropertyGroup>
     <_ShiroBotILRepackTaskAssembly>$(MSBuildThisFileDirectory)..\tools\ILRepack.Lib.MSBuild.Task.dll</_ShiroBotILRepackTaskAssembly>
-    <_ShiroBotILRepackTaskAssembly Condition="!Exists('$(_ShiroBotILRepackTaskAssembly)')">$(NuGetPackageRoot)ilrepack.lib.msbuild.task\2.0.45\build\ILRepack.Lib.MSBuild.Task.dll</_ShiroBotILRepackTaskAssembly>
+    <_ShiroBotILRepackTaskAssembly Condition="!Exists('$(_ShiroBotILRepackTaskAssembly)')">$(NuGetPackageRoot)ilrepack.lib.msbuild.task\2.0.48\build\ILRepack.Lib.MSBuild.Task.dll</_ShiroBotILRepackTaskAssembly>
     <_ShiroBotNativeManifestFile>$(IntermediateOutputPath)ShiroBot.PluginRuntimeManifest.json</_ShiroBotNativeManifestFile>
   </PropertyGroup>
 

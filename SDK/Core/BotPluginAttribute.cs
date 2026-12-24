@@ -27,8 +27,9 @@ public sealed class BotPluginAttribute(string id) : Attribute
     /// <summary>
     ///     Platforms this plugin supports for discovery: an empty array (<c>[]</c>) declares a general plugin that
     ///     works on all platforms (even when referencing a Model assembly for optional extensions), platform short
-    ///     names such as <c>["QQ"]</c> or <c>["QQ", "Telegram"]</c> limit it to those platforms, and
+    ///     names such as <c>[BotPlatform.QQ, BotPlatform.Telegram]</c> limit it to those platforms, and
     ///     <see langword="null" /> leaves it undeclared so catalogs fall back to assembly reference inference.
+    ///     Custom adapters can supply their own short names alongside <see cref="BotPlatform"/> constants.
     /// </summary>
     public string[]? Models { get; init; }
 

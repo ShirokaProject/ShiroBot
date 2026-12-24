@@ -37,6 +37,18 @@ public sealed class HelloPlugin : PluginBase
 }
 ```
 
+## Platform discovery
+
+Use `Models` to tell plugin catalogs which platforms a plugin supports.
+
+```csharp
+[BotPlugin("MusicSearch", Models = [BotPlatform.QQ, BotPlatform.Telegram])]
+```
+
+The SDK also provides `BotPlatform.Discord`. Custom adapters can use their own short names
+alongside these constants. Set `Models = []` for all platforms or omit it to let catalogs
+infer support from assembly references. This metadata does not filter incoming messages.
+
 ## Version and ABI
 
 Package versions follow the host version. Each shared assembly keeps its own ABI version:

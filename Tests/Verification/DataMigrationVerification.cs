@@ -579,5 +579,5 @@ internal static class DataMigrationVerification
     }
 }
 
-[BotPlugin("metadata-models-probe", Models = ["QQ", "Telegram", "qq"], DependencyOnly = true)]
+[BotPlugin("metadata-models-probe", Models = [BotPlatform.QQ, BotPlatform.Telegram, "qq"], DependencyOnly = true)]
 internal sealed class PluginModelMetadataProbe;

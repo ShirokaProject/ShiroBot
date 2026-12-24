@@ -13,6 +13,6 @@
     <PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="5.12.0" />
     <PackageVersion Include="Spectre.Console" Version="0.57.2" />
     <PackageVersion Include="System.CommandLine" Version="3.0.1" />
-    <PackageVersion Include="Tomlyn" Version="2.11.2" />
+    <PackageVersion Include="Tomlyn" Version="2.11.6" />
   </ItemGroup>
 </Project>
