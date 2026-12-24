@@ -444,6 +444,10 @@ public static class ConsoleOutput
     {
         // Invoke completion providers outside OutputLock to avoid ABBA deadlocks with subsystem locks that log.
         var initialCompletions = completions?.Invoke();
+        // A redirected Windows process may have no console buffer, even before the first ReadKey.
+        if (Console.IsInputRedirected || !CanRenderTerminalOutput())
+            return ReadPromptFallback(prompt, initialCompletions);
+
         lock (OutputLock)
         {
             _completionOptions = initialCompletions;
@@ -647,9 +651,16 @@ public static class ConsoleOutput
         lock (OutputLock)
         {
             _completionOptions = completions;
-            Console.ForegroundColor = ConsoleColor.Gray;
-            Console.Write(prompt);
-            Console.ResetColor();
+            if (CanRenderTerminalOutput())
+            {
+                Console.ForegroundColor = ConsoleColor.Gray;
+                Console.Write(prompt);
+                Console.ResetColor();
+            }
+            else
+            {
+                Console.Write(prompt);
+            }
         }
 
         var input = Console.ReadLine() ?? string.Empty;

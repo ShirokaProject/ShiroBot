@@ -35,7 +35,8 @@ internal static partial class ConsoleOutputVerification
         var originalOut = Console.Out;
         try
         {
-            Console.SetOut(TextWriter.Null);
+            using var redirected = new StringWriter();
+            Console.SetOut(redirected);
             var invoked = false;
             var result = ConsoleOutput.ReadPrompt("> ", () =>
             {
@@ -51,6 +52,8 @@ internal static partial class ConsoleOutputVerification
                 return [new ConsoleOutput.ConsoleCommandOption("plugin list", "显示已加载插件")];
             });
 
+            if (!redirected.ToString().EndsWith(Environment.NewLine + "> ", StringComparison.Ordinal))
+                throw new Exception("Redirected prompt must appear once without cursor formatting.");
             if (!invoked || result != "done")
                 throw new Exception($"Unexpected ReadPrompt verification result: invoked={invoked}, result={result}");
         }
