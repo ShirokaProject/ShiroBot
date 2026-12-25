@@ -25,15 +25,89 @@ internal sealed class DiagnosticsEndpoints(
     private void MapLogs(RouteGroupBuilder api)
     {
         api.MapGet("/logs/sources", () => Results.Ok(logHub.GetSources()));
+        api.MapGet("/logs/runs", () => Results.Ok(logHub.GetRuns()));
+        api.MapGet("/logs/runs/{runId}", (string runId, HttpContext context) =>
+        {
+            if (!LocalLogStore.IsSafeRunId(runId))
+                return Results.BadRequest(new ApiError("invalid_run_id", "无效的日志运行 ID。"));
+            var source = context.Request.Query.TryGetValue("source", out var sourceValues)
+                ? sourceValues.ToString()
+                : "all";
+            var limit = context.Request.Query.TryGetValue("limit", out var limitValues) &&
+                        int.TryParse(limitValues.ToString(), out var parsedLimit)
+                ? parsedLimit
+                : HostLogHub.MaxAllHistory;
+            var entries = logHub.GetRunEntries(runId, source, limit);
+            if (entries is null)
+                return Results.NotFound(new ApiError("run_not_found", "未找到对应的运行日志。"));
+            return Results.Ok(new { id = runId, source, data = entries });
+        });
+        api.MapDelete("/logs/runs/{runId}", (string runId) =>
+        {
+            return logHub.DeleteRun(runId) switch
+            {
+                LocalLogStore.DeleteRunResult.Deleted => Results.Ok(new { ok = true, id = runId }),
+                LocalLogStore.DeleteRunResult.Invalid => Results.BadRequest(new ApiError("invalid_run_id", "无效的日志运行 ID。")),
+                LocalLogStore.DeleteRunResult.Active => Results.Conflict(new ApiError("run_active", "当前正在写入的 latest.jsonl 不能删除。")),
+                _ => Results.NotFound(new ApiError("run_not_found", "未找到对应的运行日志。"))
+            };
+        });
+        api.MapGet("/runtime/logs", (HttpContext context) =>
+        {
+            var source = context.Request.Query.TryGetValue("source", out var sourceValues)
+                ? sourceValues.ToString()
+                : "all";
+            var limit = context.Request.Query.TryGetValue("limit", out var limitValues) &&
+                        int.TryParse(limitValues.ToString(), out var parsedLimit)
+                ? parsedLimit
+                : HostLogHub.MaxAllHistory;
+            var date = DateTime.Now.Date;
+            if (context.Request.Query.TryGetValue("date", out var dateValues) &&
+                !DateTime.TryParseExact(dateValues.ToString(), "yyyy-MM-dd",
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None, out date))
+                return Results.BadRequest(new ApiError("invalid_date", "日期格式必须是 YYYY-MM-DD。"));
+
+            var entries = logHub.GetDateEntries(date, source, limit);
+            var logs = entries.Select((entry, index) => new
+            {
+                id = index + 1,
+                kind = entry.Source.Equals("system", StringComparison.OrdinalIgnoreCase) ? "system" : "plugin",
+                level = entry.Level switch
+                {
+                    "log" => "LOG",
+                    "warning" => "WARN",
+                    "error" => "ERROR",
+                    "success" => "SUCCESS",
+                    _ => "INFO"
+                },
+                date = entry.Time.Length >= 10 ? entry.Time[..10] : date.ToString("yyyy-MM-dd"),
+                time = entry.Time.Length >= 19 ? entry.Time[11..19] : entry.Time,
+                source = entry.Source,
+                message = entry.Message,
+                raw = $"[{entry.Time}] [{entry.Source}] {entry.Message}",
+                traceId = "-"
+            });
+            return Results.Ok(new { logs });
+        });
         api.MapGet("/logs/stream", async context =>
         {
             var source = context.Request.Query.TryGetValue("source", out var sourceValues)
                 ? sourceValues.ToString()
                 : "all";
-            var tail = context.Request.Query.TryGetValue("tail", out var tailValues) &&
-                       int.TryParse(tailValues.ToString(), out var parsedTail)
-                ? parsedTail
-                : 100;
+            var tail = 100;
+            if (context.Request.Query.TryGetValue("tail", out var tailValues))
+            {
+                var rawTail = tailValues.ToString().Trim();
+                if (string.Equals(rawTail, "all", StringComparison.OrdinalIgnoreCase))
+                    tail = HostLogHub.AllHistory;
+                else if (int.TryParse(rawTail, out var parsedTail))
+                    tail = parsedTail;
+            }
+            var scope = context.Request.Query.TryGetValue("scope", out var scopeValues)
+                ? scopeValues.ToString().Trim()
+                : "run";
+            var currentRunOnly = !string.Equals(scope, "all", StringComparison.OrdinalIgnoreCase);
 
             context.Response.ContentType = "text/event-stream";
             context.Response.Headers.CacheControl = "no-cache, no-transform";
@@ -41,7 +115,8 @@ internal sealed class DiagnosticsEndpoints(
             context.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
             try
             {
-                await logHub.StreamAsync(context.Response.Body, source, tail, context.RequestAborted).ConfigureAwait(false);
+                await logHub.StreamAsync(context.Response.Body, source, tail, context.RequestAborted, currentRunOnly)
+                    .ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested) { }
             catch (Exception error) when (error is IOException or OperationCanceledException)

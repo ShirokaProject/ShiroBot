@@ -11,6 +11,9 @@ namespace ShiroBot.Hosting.Logging;
 internal sealed class HostLogHub : IDisposable
 {
     private const int MaxHistory = 1000;
+    internal const int AllHistory = -1;
+    internal const int MaxAllHistory = 50000;
+    private const int HistoryStreamBatchSize = 500;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly TimeProvider _clock;
     private readonly Queue<LogEntry> _history = new();
@@ -261,23 +264,128 @@ internal sealed class HostLogHub : IDisposable
         ];
     }
 
-    public LogEntry[] GetHistory(string source, int tail)
+    public LogEntry[] GetHistory(string source, int tail, bool currentRunOnly = false)
     {
-        Func<LogEntry[]> read;
-        lock (_lock) read = CaptureHistory(source, Math.Clamp(tail, 0, MaxHistory));
+        var normalizedTail = NormalizeHistoryTail(tail);
+        return ReadFromStoreOrMemory(
+            files => files.CaptureHistory(source, normalizedTail, currentRunOnly),
+            () => ReadMemoryHistory(source, normalizedTail));
+    }
+
+    public LocalLogStore.LogRunInfo[] GetRuns() =>
+        ReadFromStoreOrMemory(files => files.CaptureRuns(), BuildMemoryRuns);
+
+    public LocalLogStore.DeleteRunResult DeleteRun(string runId)
+    {
+        if (!LocalLogStore.IsSafeRunId(runId)) return LocalLogStore.DeleteRunResult.Invalid;
+        if (string.Equals(runId, LocalLogStore.ActiveRunId, StringComparison.OrdinalIgnoreCase))
+            return LocalLogStore.DeleteRunResult.Active;
+
+        lock (_lock)
+        {
+            if (_disposed || _files is null) return LocalLogStore.DeleteRunResult.NotFound;
+            try
+            {
+                return _files.DeleteRun(runId);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                return LocalLogStore.DeleteRunResult.NotFound;
+            }
+        }
+    }
+
+    public LogEntry[]? GetRunEntries(string runId, string source = "all", int limit = MaxAllHistory)
+    {
+        if (!LocalLogStore.IsSafeRunId(runId)) return null;
+        source = string.IsNullOrWhiteSpace(source) ? "all" : source.Trim();
+        return ReadFromStoreOrMemory(
+            files => files.CaptureRunEntries(runId, source, limit),
+            () => string.Equals(runId, LocalLogStore.ActiveRunId, StringComparison.OrdinalIgnoreCase)
+                ? ReadMemoryHistory(source, limit)
+                : null);
+    }
+
+    public LogEntry[] GetDateEntries(DateTime date, string source = "all", int limit = MaxAllHistory)
+    {
+        source = string.IsNullOrWhiteSpace(source) ? "all" : source.Trim();
+        var prefix = date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        return ReadFromStoreOrMemory(
+            files => files.CaptureDateEntries(date, source, limit),
+            () => ReadMemoryDate(prefix, source, limit));
+    }
+
+    private T ReadFromStoreOrMemory<T>(Func<LocalLogStore, Func<T>> capture, Func<T> fallback)
+    {
+        Func<T> read;
+        lock (_lock)
+        {
+            if (_files is not null)
+            {
+                var files = _files;
+                try
+                {
+                    var snapshot = capture(files);
+                    read = () =>
+                    {
+                        try { return snapshot(); }
+                        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                        {
+                            lock (_lock)
+                            {
+                                if (ReferenceEquals(_files, files)) FallBackToMemory(error);
+                                return fallback();
+                            }
+                        }
+                    };
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    FallBackToMemory(error);
+                    var memory = fallback();
+                    read = () => memory;
+                }
+            }
+            else
+            {
+                var memory = fallback();
+                read = () => memory;
+            }
+        }
+
         return read();
     }
 
+    private LocalLogStore.LogRunInfo[] BuildMemoryRuns()
+    {
+        if (_history.Count == 0) return [];
+        var first = _history.First();
+        var last = _history.Last();
+        var date = first.Time.Length >= 10
+            ? first.Time[..10]
+            : _clock.GetLocalNow().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        return [new LocalLogStore.LogRunInfo(LocalLogStore.ActiveRunId, true, date, null, first.Time, last.Time, 0, "当前运行")];
+    }
+
+    private LogEntry[] ReadMemoryDate(string datePrefix, string source, int limit) =>
+        [.. _history.Where(entry => entry.Time.StartsWith(datePrefix, StringComparison.Ordinal) &&
+                                   (source.Equals("all", StringComparison.OrdinalIgnoreCase) ||
+                                    entry.Source.Equals(source, StringComparison.OrdinalIgnoreCase)))
+            .TakeLast(Math.Clamp(limit, 1, MaxAllHistory))];
+
+    private static int NormalizeHistoryTail(int tail) =>
+        tail < 0 ? MaxAllHistory : Math.Clamp(tail, 0, MaxHistory);
+
     // Capture file lengths under the publication lock; scan them after releasing it.
     // Records appended during the scan are delivered only through the live queue.
-    private Func<LogEntry[]> CaptureHistory(string source, int tail)
+    private Func<LogEntry[]> CaptureHistory(string source, int tail, bool currentRunOnly = false)
     {
         if (_files is not null)
         {
             var files = _files;
             try
             {
-                var snapshot = files.CaptureHistory(source, tail);
+                var snapshot = files.CaptureHistory(source, tail, currentRunOnly);
                 return () =>
                 {
                     try { return snapshot(); }
@@ -305,12 +413,13 @@ internal sealed class HostLogHub : IDisposable
         [.. _history.Where(entry => source.Equals("all", StringComparison.OrdinalIgnoreCase) ||
                                    entry.Source.Equals(source, StringComparison.OrdinalIgnoreCase)).TakeLast(tail)];
 
-    public async Task StreamAsync(Stream stream, string source, int tail, CancellationToken cancellationToken)
+    public async Task StreamAsync(Stream stream, string source, int tail, CancellationToken cancellationToken,
+        bool currentRunOnly = false)
     {
         using var stopped = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var token = stopped.Token;
         source = string.IsNullOrWhiteSpace(source) ? "all" : source.Trim();
-        tail = Math.Clamp(tail, 0, MaxHistory);
+        var effectiveTail = NormalizeHistoryTail(tail);
         var id = Guid.NewGuid();
         var channel = Channel.CreateBounded<LogEntry>(new BoundedChannelOptions(MaxHistory)
         {
@@ -321,17 +430,31 @@ internal sealed class HostLogHub : IDisposable
         lock (_lock)
         {
             if (_disposed) return;
-            readHistory = CaptureHistory(source, tail);
+            readHistory = CaptureHistory(source, effectiveTail, currentRunOnly);
             boundary = _sequence;
             _subscribers[id] = channel;
         }
 
         try
         {
-            await SendAsync(stream, new { type = "connected", source, tail }, token).ConfigureAwait(false);
+            await SendAsync(stream, new { type = "connected", source, tail = effectiveTail }, token).ConfigureAwait(false);
             var history = readHistory();
             readHistory = null!; // Release snapshot references during an idle connection.
-            await SendAsync(stream, new { type = "history", data = history }, token).ConfigureAwait(false);
+            if (history.Length <= HistoryStreamBatchSize)
+            {
+                await SendAsync(stream, new { type = "history", data = history }, token).ConfigureAwait(false);
+            }
+            else
+            {
+                await SendAsync(stream, new { type = "history", data = history.AsSpan(0, HistoryStreamBatchSize).ToArray() }, token)
+                    .ConfigureAwait(false);
+                for (var offset = HistoryStreamBatchSize; offset < history.Length; offset += HistoryStreamBatchSize)
+                {
+                    var count = Math.Min(HistoryStreamBatchSize, history.Length - offset);
+                    await SendAsync(stream, new { type = "logs", data = history.AsSpan(offset, count).ToArray() }, token)
+                        .ConfigureAwait(false);
+                }
+            }
             history = [];
             var batch = new List<LogEntry>(100);
             var available = channel.Reader.WaitToReadAsync(token).AsTask();

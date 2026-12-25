@@ -311,9 +311,11 @@ internal sealed class HostEventDispatcher(
         Func<LoadedPluginHandle, IBotEventSubscriber, Task> dispatch,
         int handledAbove = int.MaxValue)
     {
-        var text = $"收到{eventName} {Describe(message, showIds?.Invoke() ?? false)}";
-        logHub.Record("system", "log", text);
-        ConsoleOutput.Log(text);
+        var recordedText = $"收到{eventName} {Describe(message, true)}";
+        logHub.Record("system", "log", recordedText);
+        ConsoleOutput.WriteTerminalOnly("log", showIds?.Invoke() ?? false
+            ? recordedText
+            : $"收到{eventName} {Describe(message, false)}");
 
         if (handlers.Length == 0) return;
 
@@ -354,7 +356,7 @@ internal sealed class HostEventDispatcher(
                 var warning =
                     $"优先级 {level.Key} 的插件 {slow} 处理{eventName}超过 {PriorityLevelTimeout.TotalSeconds:0} 秒，继续分发给后续插件。";
                 logHub.Record("system", "warning", warning);
-                ConsoleOutput.Warning(warning);
+                ConsoleOutput.WriteTerminalOnly("warning", warning);
             }
 
             if (!markedBefore && message.IsHandled()) handledAbove = Math.Min(handledAbove, level.Key);
@@ -378,7 +380,7 @@ internal sealed class HostEventDispatcher(
         {
             var errorMessage = $"插件功能执行失败: {plugin.Name} - {ex.Message}";
             logHub.Record(plugin.Name, "error", errorMessage);
-            ConsoleOutput.Error(errorMessage);
+            ConsoleOutput.WriteTerminalOnly("error", errorMessage);
             runtimeState.RecordEvent(errorMessage, "error");
         }
     }

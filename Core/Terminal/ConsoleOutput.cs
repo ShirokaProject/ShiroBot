@@ -63,8 +63,12 @@ public static class ConsoleOutput
     private static readonly List<(string Text, ConsoleColor Color)> ScreenRows = [];
 
     private static readonly char RuleChar = Console.OutputEncoding.CodePage == 20127 ? '-' : '─';
+    private static Action<string, string>? _logSink;
 
     public static bool IsEnabled { get; set; } = true;
+
+    /// <summary>Mirrors host console output into HostLogHub; invoked outside OutputLock and independent of IsEnabled.</summary>
+    internal static void SetLogSink(Action<string, string>? sink) => Volatile.Write(ref _logSink, sink);
 
     /// <summary>
     ///     The words typed before the one being completed, and that partial word. A leading "/" (as in chat commands)
@@ -83,28 +87,49 @@ public static class ConsoleOutput
 
     public static void Log(string message)
     {
-        WriteLine(message, ConsoleColor.Gray);
+        Emit("log", message, ConsoleColor.Gray);
     }
 
     public static void Info(string message)
     {
-        WriteLine(message, ConsoleColor.Cyan);
+        Emit("info", message, ConsoleColor.Cyan);
     }
 
     public static void Success(string message)
     {
-        WriteLine(message, ConsoleColor.Green);
+        Emit("success", message, ConsoleColor.Green);
     }
 
     public static void Warning(string message)
     {
-        WriteLine(message, ConsoleColor.Yellow);
+        Emit("warning", message, ConsoleColor.Yellow);
     }
 
     public static void Error(string message)
     {
-        WriteLine(message, ConsoleColor.Red);
+        Emit("error", message, ConsoleColor.Red);
     }
+
+    /// <summary>Writes to the terminal only without mirroring to HostLogHub (used by callers that record logs directly or print secrets).</summary>
+    internal static void WriteTerminalOnly(string level, string message)
+    {
+        WriteLine(message, ColorForLevel(level));
+    }
+
+    private static void Emit(string level, string message, ConsoleColor color)
+    {
+        Volatile.Read(ref _logSink)?.Invoke(level, message);
+        WriteLine(message, color);
+    }
+
+    private static ConsoleColor ColorForLevel(string level) => level switch
+    {
+        "info" => ConsoleColor.Cyan,
+        "success" => ConsoleColor.Green,
+        "warning" => ConsoleColor.Yellow,
+        "error" => ConsoleColor.Red,
+        _ => ConsoleColor.Gray
+    };
 
     /// <summary>
     ///     A notice floating above the prompt, like a completion menu: it stays put while logs scroll past above it and

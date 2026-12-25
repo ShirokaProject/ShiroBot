@@ -14,7 +14,7 @@ public class CoreConfig
         GroupLabel = "运行时", GroupIcon = "settings", GroupDescription = "运行时行为与日志设置。", GroupOrder = 10, Order = 20)]
     public bool EnableLog { get; set; } = true;
 
-    [ConfigField("在消息日志中显示群 ID 和用户 ID；修改后即时生效。", Label = "显示群与用户 ID", Default = "false", Group = "runtime",
+    [ConfigField("是否在终端消息日志中显示群 ID 和用户 ID；Dashboard 日志始终记录 ID，可在运行日志页随时切换显示。修改后即时生效。", Label = "终端显示群与用户 ID", Default = "false", Group = "runtime",
         GroupLabel = "运行时", GroupOrder = 10, Order = 25)]
     public bool Showid { get; set; } = false;
 
@@ -79,7 +79,7 @@ public class CoreConfig
 
 public sealed class LocalLogConfig
 {
-    [ConfigField("默认开启。写入运行目录的 logs 文件夹，Dashboard 历史按需从文件读取，不再保留内存历史副本。修改即时生效。", Label = "保存日志到本地", Default = "true",
+    [ConfigField("默认开启。当前运行写入 logs/latest.jsonl（退出或下次启动时归档为 yyyyMMdd-N.jsonl），登录审计独立写入 api-login-yyyyMMdd.jsonl。修改即时生效。", Label = "保存日志到本地", Default = "true",
         Order = 30)]
     public bool SaveToFile { get; set; } = true;
 
