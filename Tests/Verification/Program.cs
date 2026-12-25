@@ -234,6 +234,11 @@ switch (args)
         await LocalLogVerification.RunAsync();
         return;
     }
+    case ["--message-activity"]:
+    {
+        await MessageActivityVerification.RunAsync();
+        return;
+    }
     case ["--idle-font-timer", var enabled]:
     {
         await IdleFontCacheVerification.RunTimerAsync(bool.Parse(enabled));
@@ -297,6 +302,7 @@ await DataMigrationVerification.RunAsync();
 await HostStartupOrderVerification.RunAsync();
 await ConsoleOutputVerification.RunAsync();
 await LocalLogVerification.RunAsync();
+await MessageActivityVerification.RunAsync();
 await PluginActionsVerification.RunAsync();
 await PluginDashboardVerification.RunAsync();
 await PluginWebPageVerification.RunAsync();

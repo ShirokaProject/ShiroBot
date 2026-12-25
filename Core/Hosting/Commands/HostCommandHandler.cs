@@ -129,10 +129,10 @@ internal sealed class HostCommandHandler(
                             break;
                         }
                         case "api":
-                            CH.Info(HandleApiCommand(splitInput));
+                            CH.WriteTerminalOnly("info", HandleApiCommand(splitInput));
                             break;
                         case "dashboard":
-                            CH.Info(OpenDashboard());
+                            CH.WriteTerminalOnly("info", OpenDashboard());
                             break;
                         case "update":
                             Print(PendingUpdateCommand.HandleAsync(UpdateTarget.Host, [.. splitInput.Skip(1)], CheckHostUpdateAsync)

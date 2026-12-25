@@ -406,8 +406,11 @@ internal sealed class MessageActivityStore : IDisposable
         }
     }
 
-    internal async Task StreamAsync(Stream output, CancellationToken cancellationToken)
+    internal async Task StreamAsync(Stream output, CancellationToken cancellationToken,
+        TimeSpan? keepAliveInterval = null)
     {
+        using var stopped = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var token = stopped.Token;
         var channel = System.Threading.Channels.Channel.CreateBounded<string>(new BoundedChannelOptions(64)
         {
             FullMode = BoundedChannelFullMode.DropOldest,
@@ -417,30 +420,31 @@ internal sealed class MessageActivityStore : IDisposable
 
         lock (_lock)
         {
+            if (_disposed) return;
             _subscribers.Add(channel);
         }
 
         try
         {
-            await WriteSseAsync(output, "{\"type\":\"connected\"}", cancellationToken).ConfigureAwait(false);
-            using var keepAlive = new PeriodicTimer(TimeSpan.FromSeconds(15));
-            while (!cancellationToken.IsCancellationRequested)
+            await WriteSseAsync(output, "{\"type\":\"connected\"}", token).ConfigureAwait(false);
+            using var keepAlive = new PeriodicTimer(keepAliveInterval ?? TimeSpan.FromSeconds(15));
+            var readTask = channel.Reader.WaitToReadAsync(token).AsTask();
+            var pingTask = keepAlive.WaitForNextTickAsync(token).AsTask();
+            while (!token.IsCancellationRequested)
             {
-                var readTask = channel.Reader.WaitToReadAsync(cancellationToken).AsTask();
-                var pingTask = keepAlive.WaitForNextTickAsync(cancellationToken).AsTask();
                 var completed = await Task.WhenAny(readTask, pingTask).ConfigureAwait(false);
                 if (completed == readTask)
                 {
                     if (!await readTask.ConfigureAwait(false)) break;
                     while (channel.Reader.TryRead(out var payload))
-                        await WriteSseAsync(output, payload, cancellationToken).ConfigureAwait(false);
+                        await WriteSseAsync(output, payload, token).ConfigureAwait(false);
+                    readTask = channel.Reader.WaitToReadAsync(token).AsTask();
                 }
                 else
                 {
                     if (!await pingTask.ConfigureAwait(false)) break;
-                    var ping = Encoding.UTF8.GetBytes(": ping\n\n");
-                    await output.WriteAsync(ping, cancellationToken).ConfigureAwait(false);
-                    await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    await WriteRawSseAsync(output, ": ping\n\n", token).ConfigureAwait(false);
+                    pingTask = keepAlive.WaitForNextTickAsync(token).AsTask();
                 }
             }
         }
@@ -450,6 +454,8 @@ internal sealed class MessageActivityStore : IDisposable
             {
                 _subscribers.Remove(channel);
             }
+            channel.Writer.TryComplete();
+            await stopped.CancelAsync().ConfigureAwait(false);
         }
     }
 
@@ -467,11 +473,16 @@ internal sealed class MessageActivityStore : IDisposable
             subscriber.Writer.TryWrite(payload);
     }
 
-    private static async Task WriteSseAsync(Stream output, string json, CancellationToken cancellationToken)
+    private static Task WriteSseAsync(Stream output, string json, CancellationToken cancellationToken) =>
+        WriteRawSseAsync(output, $"data: {json}\n\n", cancellationToken);
+
+    private static async Task WriteRawSseAsync(Stream output, string frame, CancellationToken cancellationToken)
     {
-        var bytes = Encoding.UTF8.GetBytes($"data: {json}\n\n");
-        await output.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
-        await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        var bytes = Encoding.UTF8.GetBytes(frame);
+        await output.WriteAsync(bytes, timeout.Token).ConfigureAwait(false);
+        await output.FlushAsync(timeout.Token).ConfigureAwait(false);
     }
 
     public void Dispose()

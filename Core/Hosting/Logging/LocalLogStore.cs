@@ -454,14 +454,20 @@ internal sealed class LocalLogStore : IDisposable
         var loginOnly = IsLogin(source);
         var safeLimit = Math.Clamp(limit, 1, HostLogHub.MaxAllHistory);
 
-        var runtimeFiles = loginOnly
+        var activeFiles = loginOnly ? [] : CaptureActiveRunFiles();
+        var sameDayArchived = loginOnly
             ? []
-            : CaptureActiveRunFiles()
-                .Concat(EnumerateArchivedRunFiles().Where(f => f.Date == targetDate)
-                    .OrderByDescending(f => f.Sequence).Select(ToSegment))
-                .Concat(EnumerateDailyFiles(LegacyRuntimePrefix, omitFirstNumber: false).Where(f => f.Date == targetDate)
-                    .OrderByDescending(f => f.Sequence).Select(ToSegment))
-                .ToArray();
+            : EnumerateArchivedRunFiles().Where(f => f.Date == targetDate)
+                .OrderByDescending(f => f.Sequence).Select(ToSegment).ToArray();
+        // Archived runs are named by their first log's date; an earlier run may have crossed midnight into targetDate.
+        var earlierArchived = loginOnly
+            ? []
+            : EnumerateArchivedRunFiles().Where(f => f.Date < targetDate)
+                .OrderByDescending(f => f.Date).ThenByDescending(f => f.Sequence).Select(ToSegment).ToArray();
+        var legacyFiles = loginOnly
+            ? []
+            : EnumerateDailyFiles(LegacyRuntimePrefix, omitFirstNumber: false).Where(f => f.Date == targetDate)
+                .OrderByDescending(f => f.Sequence).Select(ToSegment).ToArray();
         var loginFiles = all || loginOnly ? CaptureDailyFiles(_login, targetDate, exactDate: true) : [];
 
         return () =>
@@ -469,8 +475,22 @@ internal sealed class LocalLogStore : IDisposable
             var matches = new List<StoredEntry>(Math.Min(safeLimit, 512));
             var datePrefix = targetDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
-            if (runtimeFiles.Length > 0)
-                matches.AddRange(ReadSnapshot(runtimeFiles, source, safeLimit, dateFilter: datePrefix));
+            if (!loginOnly)
+            {
+                var runtimeFiles = new List<Segment>(activeFiles.Length + sameDayArchived.Length + legacyFiles.Length);
+                runtimeFiles.AddRange(activeFiles);
+                runtimeFiles.AddRange(sameDayArchived);
+                foreach (var segment in earlierArchived)
+                {
+                    var lastDate = DateFromTimestamp(ReadLastTimestamp(segment.Path));
+                    if (lastDate is not null && string.CompareOrdinal(lastDate, datePrefix) >= 0)
+                        runtimeFiles.Add(segment);
+                }
+
+                runtimeFiles.AddRange(legacyFiles);
+                if (runtimeFiles.Count > 0)
+                    matches.AddRange(ReadSnapshot([.. runtimeFiles], source, safeLimit, dateFilter: datePrefix));
+            }
             if (loginFiles.Length > 0)
                 matches.AddRange(ReadSnapshot(loginFiles, source, safeLimit, dateFilter: datePrefix));
 

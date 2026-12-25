@@ -149,6 +149,27 @@ internal static class LocalLogVerification
             if (second.DeleteRun("20261101-1") != LocalLogStore.DeleteRunResult.NotFound)
                 throw new Exception("Deleting missing run did not return NotFound");
         }
+
+        // Cross-midnight run: started on day 1, continued past midnight into day 2, then archived under day 1's date.
+        var midnightClock = new TestClock();
+        var midnightRoot = Path.Combine(root, "cross-midnight");
+        using (var spanRun = new HostLogHub(midnightClock))
+        {
+            spanRun.Configure(new LocalLogConfig { SaveToFile = true }, midnightRoot);
+            spanRun.Record("system", "info", "before-midnight");
+            midnightClock.Advance(TimeSpan.FromDays(1));
+            spanRun.Record("system", "info", "after-midnight");
+        }
+
+        using (var afterRestart = new HostLogHub(midnightClock))
+        {
+            afterRestart.Configure(new LocalLogConfig { SaveToFile = true }, midnightRoot);
+            afterRestart.Record("system", "info", "day-two-fresh");
+            var dayTwo = afterRestart.GetDateEntries(new DateTime(2026, 11, 2))
+                .Select(entry => entry.Message).ToArray();
+            if (!dayTwo.SequenceEqual(["after-midnight", "day-two-fresh"]))
+                throw new Exception("Date query missed cross-midnight entries from previous-day archived run");
+        }
     }
 
     private static void VerifyRetention(string root)
