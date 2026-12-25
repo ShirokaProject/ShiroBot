@@ -24,7 +24,7 @@ internal static class LogSseVerification
         hub.Record("fixture", "info", "initial");
         var web = new WebHostContext(origin, false);
         var bot = new BotContext(null, [], [], web, hub);
-        var endpoints = new DiagnosticsEndpoints(bot, null!, hub);
+        var endpoints = new DiagnosticsEndpoints(bot, new ContactDirectory(bot), null!, hub);
         var config = new ApiHostConfig { Enable = true, EnableDashboard = false, ListenUrls = [origin], Token = "sse-test" };
         await using var server = new HostHttpServer(Options.Create(config), [endpoints], web);
         await server.StartAsync(CancellationToken.None);
@@ -71,7 +71,38 @@ internal static class LogSseVerification
             if (history.RootElement.GetProperty("data")[0].GetProperty("message").GetString() != "中文😀\nsecond line")
                 throw new Exception("SSE reconnect lost recent history.");
         }
-        Console.WriteLine("PASS SSE HTTP auth, headers, history/live filtering, UTF-8/multiline, heartbeat, disconnect and reconnect.");
+        using (var response = await client.GetAsync("/api/v1/logs/stream?token=sse-test&source=fixture&tail=all",
+                   HttpCompletionOption.ResponseHeadersRead, deadline.Token))
+        {
+            response.EnsureSuccessStatusCode();
+            using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(deadline.Token));
+            using var connected = await ReadEvent(reader, deadline.Token);
+            using var history = await ReadEvent(reader, deadline.Token);
+            if (history.RootElement.GetProperty("data").GetArrayLength() != 2 ||
+                history.RootElement.GetProperty("data")[0].GetProperty("message").GetString() != "initial")
+                throw new Exception("SSE tail=all did not return all history from the beginning.");
+        }
+        using (var runs = await client.GetAsync("/api/v1/logs/runs?token=sse-test", deadline.Token))
+        {
+            runs.EnsureSuccessStatusCode();
+            using var doc = JsonDocument.Parse(await runs.Content.ReadAsStringAsync(deadline.Token));
+            if (doc.RootElement.GetArrayLength() != 1 || doc.RootElement[0].GetProperty("id").GetString() != "latest")
+                throw new Exception("GET /api/v1/logs/runs did not return active run.");
+        }
+        using (var badRun = await client.GetAsync("/api/v1/logs/runs/..%2Fconfig.toml?token=sse-test", deadline.Token))
+            if (badRun.StatusCode != HttpStatusCode.BadRequest)
+                throw new Exception("Path traversal run id was not rejected with 400.");
+        using (var deleteActive = await client.DeleteAsync("/api/v1/logs/runs/latest?token=sse-test", deadline.Token))
+            if (deleteActive.StatusCode != HttpStatusCode.Conflict)
+                throw new Exception("Deleting active latest.jsonl was not rejected with 409.");
+        using (var byDate = await client.GetAsync($"/api/v1/runtime/logs?token=sse-test&date={DateTime.Now:yyyy-MM-dd}", deadline.Token))
+        {
+            byDate.EnsureSuccessStatusCode();
+            using var doc = JsonDocument.Parse(await byDate.Content.ReadAsStringAsync(deadline.Token));
+            if (doc.RootElement.GetProperty("logs").GetArrayLength() < 2)
+                throw new Exception("GET /api/v1/runtime/logs did not return logs for today.");
+        }
+        Console.WriteLine("PASS SSE HTTP auth, headers, history/live filtering, tail=all, runs, runtime/logs, UTF-8/multiline, heartbeat, disconnect and reconnect.");
     }
 
     private static async Task<JsonDocument> ReadEvent(StreamReader reader, CancellationToken token)

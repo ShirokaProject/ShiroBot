@@ -21,6 +21,7 @@ internal static class LocalLogVerification
         try
         {
             VerifyStorage(Path.Combine(root, "storage"));
+            VerifyRunArchiving(Path.Combine(root, "runs"));
             VerifyRetention(Path.Combine(root, "retention"));
             VerifyRotationAndCorruption(Path.Combine(root, "rotate"));
             VerifyFailure(Path.Combine(root, "failure"));
@@ -57,6 +58,8 @@ internal static class LocalLogVerification
             Parallel.For(0, 1200, i => hub.Record(i % 2 == 0 ? "adapter" : "plugin", "info", "record-" + i));
             if (hub.MemoryHistoryCount != 0 || hub.GetHistory("all", 5000).Length != 1000)
                 throw new Exception("Disk-only history count changed");
+            if (hub.GetHistory("all", HostLogHub.AllHistory).Length != 1203)
+                throw new Exception("AllHistory did not return all retained disk logs");
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();
@@ -91,6 +94,61 @@ internal static class LocalLogVerification
         var payload = new string('z', 16000);
         hub.Record("system", "info", payload);
         return new WeakReference(payload);
+    }
+
+    private static void VerifyRunArchiving(string root)
+    {
+        var clock = new TestClock();
+        var logsDir = Path.Combine(root, "logs");
+        using (var first = new HostLogHub(clock))
+        {
+            first.Configure(new LocalLogConfig { SaveToFile = true }, root);
+            first.Record("system", "info", "run-1-start");
+            first.Record("system", "info", "run-1-end");
+            if (!File.Exists(Path.Combine(logsDir, "latest.jsonl")))
+                throw new Exception("Active run did not write to latest.jsonl");
+            var activeRuns = first.GetRuns();
+            if (activeRuns.Length != 1 || activeRuns[0].Id != "latest" || !activeRuns[0].Active)
+                throw new Exception("Active run was not listed as latest");
+        }
+
+        if (File.Exists(Path.Combine(logsDir, "latest.jsonl")) ||
+            !File.Exists(Path.Combine(logsDir, "20261101-1.jsonl")))
+            throw new Exception("Clean shutdown did not archive latest.jsonl to 20261101-1.jsonl");
+
+        // Simulate a crashed run leaving latest.jsonl behind before the next startup.
+        File.WriteAllText(Path.Combine(logsDir, "latest.jsonl"),
+            "{\"writeTicks\":1,\"time\":\"2026-11-01 12:05:00\",\"source\":\"system\",\"level\":\"info\",\"message\":\"crashed-run\"}\n");
+
+        using (var second = new HostLogHub(clock))
+        {
+            second.Configure(new LocalLogConfig { SaveToFile = true }, root);
+            second.Record("system", "info", "run-2-start");
+            if (!File.Exists(Path.Combine(logsDir, "20261101-2.jsonl")))
+                throw new Exception("Startup did not archive leftover crashed latest.jsonl to 20261101-2.jsonl");
+            if (!second.GetHistory("all", HostLogHub.AllHistory, currentRunOnly: true)
+                    .Select(entry => entry.Message).SequenceEqual(["run-2-start"]))
+                throw new Exception("currentRunOnly history leaked entries from previous runs");
+            var runs = second.GetRuns();
+            if (!runs.Select(run => run.Id).SequenceEqual(["latest", "20261101-2", "20261101-1"]))
+                throw new Exception("Run list order did not place latest followed by newest archived runs");
+            if (!second.GetRunEntries("20261101-1")!.Select(entry => entry.Message)
+                    .SequenceEqual(["run-1-start", "run-1-end"]))
+                throw new Exception("Archived run reader returned wrong entries");
+            if (second.GetRunEntries("../config.toml") is not null || second.GetRunEntries("20261101-99") is not null)
+                throw new Exception("Unsafe or missing run id was not rejected");
+            if (second.GetDateEntries(new DateTime(2026, 11, 1)).Length != 4)
+                throw new Exception("Date query did not aggregate active and archived runs");
+            if (second.DeleteRun("latest") != LocalLogStore.DeleteRunResult.Active)
+                throw new Exception("Active latest.jsonl must not be deletable");
+            if (second.DeleteRun("../config.toml") != LocalLogStore.DeleteRunResult.Invalid)
+                throw new Exception("Unsafe run id deletion was not rejected");
+            if (second.DeleteRun("20261101-1") != LocalLogStore.DeleteRunResult.Deleted ||
+                File.Exists(Path.Combine(logsDir, "20261101-1.jsonl")))
+                throw new Exception("Archived run deletion failed");
+            if (second.DeleteRun("20261101-1") != LocalLogStore.DeleteRunResult.NotFound)
+                throw new Exception("Deleting missing run did not return NotFound");
+        }
     }
 
     private static void VerifyRetention(string root)
@@ -202,6 +260,8 @@ internal static class LocalLogVerification
         if (!fields.EnumerateArray().Any(item =>
                 item.GetProperty("key").GetString() == "logs" && item.GetProperty("group_id").GetString() == "logs"))
             throw new Exception("Config center did not expose a logs category");
+        if (fields.EnumerateArray().Any(item => item.GetProperty("key").GetString() == "showid"))
+            throw new Exception("Config center still exposed showid after moving the toggle to the Logs page");
         manager.SetConfigValue(path, "logs.save_to_file", false);
         for (var attempt = 0; attempt < 100 && hub.IsFileLogging; attempt++) await Task.Delay(50);
         if (hub.IsFileLogging || active.Logs.SaveToFile) throw new Exception("Disabling file logs did not hot reload");

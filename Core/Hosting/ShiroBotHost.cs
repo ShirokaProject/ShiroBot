@@ -106,8 +106,8 @@ internal sealed class ShiroBotHost(HostLifetime lifetime, HostLogHub logs) : IAs
     {
         if (!api.Enable) return;
         CH.Success("API 地址: " + api.GetPrimaryBaseUrl());
-        if (api.EnableDashboard) CH.Success("Dashboard 地址（点击直接登录）: " + api.GetDashboardLoginUrl());
-        CH.Warning("API 鉴权密钥: " + api.Token);
+        if (api.EnableDashboard) CH.WriteTerminalOnly("success", "Dashboard 地址（点击直接登录）: " + api.GetDashboardLoginUrl());
+        CH.WriteTerminalOnly("warning", "API 鉴权密钥: " + api.Token);
     }
 
     private static bool ShouldStartConsole(HostOptions options, CoreConfig config)

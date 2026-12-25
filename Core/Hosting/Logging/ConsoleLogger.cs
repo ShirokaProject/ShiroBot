@@ -16,36 +16,36 @@ internal sealed class ConsoleLogger(string? prefix = null, HostLogHub? logHub = 
 
     public void Log(string message)
     {
-        Write("log", message, ConsoleOutput.Log);
+        Write("log", message);
     }
 
     public void Info(string message)
     {
-        Write("info", message, ConsoleOutput.Info);
+        Write("info", message);
     }
 
     public void Success(string message)
     {
-        Write("success", message, ConsoleOutput.Success);
+        Write("success", message);
     }
 
     public void Warning(string message)
     {
-        Write("warning", message, ConsoleOutput.Warning);
+        Write("warning", message);
     }
 
     public void Error(string message)
     {
-        Write("error", message, ConsoleOutput.Error);
+        Write("error", message);
     }
 
-    private void Write(string level, string message, Action<string> writeConsole)
+    private void Write(string level, string message)
     {
         // Adapter failures may be caught and logged by an existing plugin.
         var base64Index = message.IndexOf("base64:", StringComparison.OrdinalIgnoreCase);
         if (base64Index >= 0) message = message[..base64Index] + "[Base64 内容已省略]";
         logHub?.Record(_source, level, message);
-        writeConsole(_prefix + message);
+        ConsoleOutput.WriteTerminalOnly(level, _prefix + message);
     }
 
     private static string ResolveSource(string? prefix)

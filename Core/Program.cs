@@ -47,10 +47,17 @@ public static class Program
             HostSelfUpdater.CleanupPrevious();
             using var logs = new HostLogHub();
             BotLog.SetDefault(new ConsoleLogger(logHub: logs));
-
-            await using var host = new ShiroBotHost(lifetime, logs);
-            using var signals = lifetime.ListenForShutdown();
-            await host.RunAsync(HostOptions.Parse(args)).ConfigureAwait(false);
+            Terminal.ConsoleOutput.SetLogSink((level, message) => logs.Record("system", level, message));
+            try
+            {
+                await using var host = new ShiroBotHost(lifetime, logs);
+                using var signals = lifetime.ListenForShutdown();
+                await host.RunAsync(HostOptions.Parse(args)).ConfigureAwait(false);
+            }
+            finally
+            {
+                Terminal.ConsoleOutput.SetLogSink(null);
+            }
         }
         catch (Exception ex)
         {

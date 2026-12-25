@@ -20,7 +20,7 @@ internal sealed partial class CoreConfigService(ConfigManager configManager)
         return
         [
             .. ComponentConfigSchemaReader.Read(typeof(CoreConfig).Assembly)
-                .Where(item => item.Key is not "protocols")
+                .Where(item => item.Key is not ("protocols" or "showid"))
                 .Select(item => item.Key == "plugin_routes"
                     ? item with
                     {
