@@ -45,7 +45,14 @@ internal static class HostServiceExtensions
         services.AddSingleton(core.PluginRoutes);
         // The TOML watcher mutates this instance. Listener changes still require a restart.
         services.AddSingleton(Options.Create(core.Api));
-        services.AddSingleton(new HostRuntimeState(DateTimeOffset.UtcNow));
+        services.AddSingleton(_ => new MessageActivityStore(Path.Combine(config.CacheDirectory, "overview-messages")));
+        services.AddSingleton(provider =>
+        {
+            var runtimeState = new HostRuntimeState(DateTimeOffset.UtcNow);
+            var (todayTotal, todayBuckets) = provider.GetRequiredService<MessageActivityStore>().GetTodayBucketsSnapshot();
+            runtimeState.SeedMessageCounts(todayTotal, todayBuckets);
+            return runtimeState;
+        });
         services.AddSingleton<SharedAssemblyResolver>();
         services.AddSingleton<ModelPackageRegistry>();
         services.AddSingleton<ComponentStartup>();
@@ -56,12 +63,14 @@ internal static class HostServiceExtensions
                 provider.GetRequiredService<WebHostContext>(), provider.GetRequiredService<HostLogHub>(),
                 provider.GetRequiredService<TemporaryFileManager>());
             bot.AttachRuntimeState(provider.GetRequiredService<HostRuntimeState>());
+            bot.AttachMessageActivity(provider.GetRequiredService<MessageActivityStore>());
             return bot;
         });
+        services.AddSingleton(provider => new ContactDirectory(provider.GetRequiredService<BotContext>()));
         services.AddSingleton(provider => new HostEventDispatcher(new Lock(),
             provider.GetRequiredService<BotContext>().ReplySubscriptions,
             provider.GetRequiredService<HostRuntimeState>(), provider.GetRequiredService<HostLogHub>(),
-            () => core.Showid, core.PluginRoutes));
+            () => core.Showid, core.PluginRoutes, provider.GetRequiredService<MessageActivityStore>()));
         services.AddSingleton<OwnerNotifier>();
         services.AddSingleton<OwnerNotify>(provider => provider.GetRequiredService<OwnerNotifier>().NotifyAsync);
         return services;

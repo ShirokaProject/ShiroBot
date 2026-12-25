@@ -12,6 +12,7 @@ namespace ShiroBot.Hosting.Http;
 
 internal sealed class DiagnosticsEndpoints(
     BotContext botContext,
+    ContactDirectory directory,
     HostEventDispatcher eventDispatcher,
     HostLogHub logHub) : IHostApiEndpoints
 {
@@ -128,8 +129,6 @@ internal sealed class DiagnosticsEndpoints(
 
     private void MapDirectory(RouteGroupBuilder api)
     {
-        var directory = new ContactDirectory(botContext);
-
         api.MapGet("/directory/{kind}", async (string kind, HttpContext context) =>
         {
             DirectoryKind? parsed = kind.ToLowerInvariant() switch

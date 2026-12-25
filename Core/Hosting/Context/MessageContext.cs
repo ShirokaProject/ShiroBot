@@ -12,7 +12,8 @@ internal sealed class MessageContext(
     Func<string, IDisposable> useInstance,
     ReplySubscriptionManager replySubscriptions,
     string ownerId,
-    HostLogHub? logHub = null) : IMessageContext
+    HostLogHub? logHub = null,
+    Action<string, Channel, IReadOnlyList<MessageSegment>, SentMessage>? onMessageSent = null) : IMessageContext
 {
     public IReplySubscription SubscribeReply(
         MessageReference message,
@@ -35,7 +36,11 @@ internal sealed class MessageContext(
         try
         {
             var result = await service.SendMessageAsync(channel, segments, cancellationToken).ConfigureAwait(false);
-            if (result.IsSuccess) MarkActiveDispatchHandled(channel);
+            if (result.IsSuccess)
+            {
+                MarkActiveDispatchHandled(channel);
+                onMessageSent?.Invoke(adapterId, channel, segments, result);
+            }
             return result with
             {
                 Reference = result.IsSuccess && !string.IsNullOrWhiteSpace(result.MessageId)
@@ -109,7 +114,11 @@ internal sealed class MessageContext(
         try
         {
             var result = await service.SendMessageAsync(channel, message, cancellationToken).ConfigureAwait(false);
-            if (result.IsSuccess) MarkActiveDispatchHandled(channel);
+            if (result.IsSuccess)
+            {
+                MarkActiveDispatchHandled(channel);
+                onMessageSent?.Invoke(adapterId, channel, message.Segments, result);
+            }
             return result with
             {
                 Reference = result.IsSuccess && !string.IsNullOrWhiteSpace(result.MessageId)

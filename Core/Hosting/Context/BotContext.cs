@@ -13,12 +13,17 @@ namespace ShiroBot.Hosting.Context;
 internal sealed class BotContext
 {
     private readonly Lock _adapterLock = new();
+    private readonly Lock _selfCacheLock = new();
+    private readonly Dictionary<string, (DateTimeOffset At, User? User)> _selfCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly TimeSpan SelfCacheDuration = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan SelfLookupTimeout = TimeSpan.FromSeconds(5);
     private readonly HostLogHub? _logHub;
     private AdapterRegistration[] _adapters = [];
     private IReadOnlyList<UserReference> _adminList;
     private IReadOnlyList<UserReference> _ownerList;
     private IRenderContext? _renderer;
     private HostRuntimeState? _runtimeState;
+    private MessageActivityStore? _messageActivity;
 
     public BotContext(IBotAdapter? adapter, IReadOnlyList<string> ownerList, IReadOnlyList<string> adminList,
         IWebHostContext webHost, HostLogHub? logHub = null, TemporaryFileManager? temporaryFiles = null)
@@ -30,7 +35,7 @@ internal sealed class BotContext
         User = new SwitchableUserService(this);
         ReplySubscriptions = new ReplySubscriptionManager();
         Message = new MessageContext(GetMessageRoute, UseMessageSource, UseInstance, ReplySubscriptions, "__host",
-            _logHub);
+            _logHub, RecordOutgoingMessage);
         Updater = new UpdaterContext();
         WebHost = webHost;
         _ownerList = ParsePermissionList(ownerList);
@@ -97,6 +102,76 @@ internal sealed class BotContext
         _runtimeState = runtimeState;
     }
 
+    internal void AttachMessageActivity(MessageActivityStore messageActivity)
+    {
+        _messageActivity = messageActivity;
+    }
+
+    private void RecordOutgoingMessage(string adapterId, Channel channel, IReadOnlyList<MessageSegment> segments,
+        SentMessage sent)
+    {
+        if (_messageActivity is null) return;
+        User? selfUser;
+        lock (_selfCacheLock)
+        {
+            _selfCache.TryGetValue(adapterId, out var cached);
+            selfUser = cached.User;
+        }
+
+        _messageActivity.RecordOutgoing(adapterId, channel, segments, sent, selfUser);
+    }
+
+    internal async Task<IReadOnlyDictionary<string, MessageActivityStore.AdapterAccountSnapshot>>
+        GetAdapterAccountsAsync(CancellationToken cancellationToken)
+    {
+        var instances = GetAdapterInstances();
+        var result = new Dictionary<string, MessageActivityStore.AdapterAccountSnapshot>(StringComparer.OrdinalIgnoreCase);
+        foreach (var instance in instances)
+        {
+            User? self = null;
+            var needFetch = true;
+            lock (_selfCacheLock)
+            {
+                if (_selfCache.TryGetValue(instance.Id, out var cached) &&
+                    DateTimeOffset.UtcNow - cached.At < SelfCacheDuration)
+                {
+                    self = cached.User;
+                    needFetch = false;
+                }
+            }
+
+            if (needFetch)
+            {
+                try
+                {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    timeout.CancelAfter(SelfLookupTimeout);
+                    using var scope = UseInstance(instance.Id);
+                    self = await User.GetSelfAsync(timeout.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException &&
+                                           !(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
+                {
+                    self = null;
+                }
+
+                lock (_selfCacheLock)
+                {
+                    _selfCache[instance.Id] = (DateTimeOffset.UtcNow, self);
+                }
+            }
+
+            result[instance.Id] = new MessageActivityStore.AdapterAccountSnapshot(
+                instance.Id,
+                self?.Id,
+                self?.Name,
+                self?.AvatarUrl,
+                instance.Platform);
+        }
+
+        return result;
+    }
+
     public HostStatus? GetHostStatus()
     {
         return _runtimeState?.CreateHostStatus();
@@ -126,7 +201,7 @@ internal sealed class BotContext
     internal IMessageContext CreatePluginMessageContext(string pluginName)
     {
         return new MessageContext(GetMessageRoute, UseMessageSource, UseInstance, ReplySubscriptions, pluginName,
-            _logHub);
+            _logHub, RecordOutgoingMessage);
     }
 
     internal TService? GetAdapterExtension<TService>() where TService : class
@@ -184,11 +259,19 @@ internal sealed class BotContext
 
     internal void UnregisterAdapter(IBotAdapter adapter)
     {
+        string? removedId = null;
         lock (_adapterLock)
         {
             var adapters = Volatile.Read(ref _adapters);
+            removedId = adapters.FirstOrDefault(entry => ReferenceEquals(entry.Adapter, adapter))?.Id;
             Volatile.Write(ref _adapters, [.. adapters.Where(entry => !ReferenceEquals(entry.Adapter, adapter))]);
         }
+
+        if (removedId is not null)
+            lock (_selfCacheLock)
+            {
+                _selfCache.Remove(removedId);
+            }
     }
 
     private (IMessageService Service, string Platform, string? InstanceId) GetMessageRoute()

@@ -54,6 +54,17 @@ internal sealed class HostRuntimeState(DateTimeOffset startedAt)
         }
     }
 
+    public void SeedMessageCounts(long total, ReadOnlySpan<int> buckets)
+    {
+        lock (_lock)
+        {
+            _messageCount = total;
+            Array.Clear(_messageBuckets);
+            var count = Math.Min(buckets.Length, _messageBuckets.Length);
+            buckets[..count].CopyTo(_messageBuckets);
+        }
+    }
+
     public void RecordIncomingMessage(DateTimeOffset? at = null)
     {
         var localTime = (at ?? DateTimeOffset.Now).LocalDateTime;

@@ -227,7 +227,7 @@ internal static class ApiAccessGuardVerification
         using var hub = new HostLogHub();
         var web = new WebHostContext(origin, false);
         var bot = new BotContext(null, [], [], web, hub);
-        var endpoints = new DiagnosticsEndpoints(bot, null!, hub);
+        var endpoints = new DiagnosticsEndpoints(bot, new ContactDirectory(bot), null!, hub);
         // The test talks to loopback, so loopback is neither ignored nor a trusted proxy here.
         var config = new ApiHostConfig
         {

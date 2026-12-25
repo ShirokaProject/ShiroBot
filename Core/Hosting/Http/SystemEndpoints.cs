@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Options;
 using ShiroBot.Configuration;
+using ShiroBot.Hosting.Context;
 using ShiroBot.Hosting.Runtime;
 using ShiroBot.Packages;
 using ShiroBot.Update;
@@ -15,6 +16,9 @@ internal sealed class SystemEndpoints(
     IOptions<ApiHostConfig> options,
     ConfigManager configManager,
     HostRuntimeState runtimeState,
+    MessageActivityStore messageActivity,
+    BotContext botContext,
+    ContactDirectory contactDirectory,
     ModelPackageRegistry modelPackages,
     HostPowerControl powerControl) : IHostApiEndpoints
 {
@@ -26,6 +30,50 @@ internal sealed class SystemEndpoints(
 
         //概览
         api.MapGet("/overview", () => Results.Ok(runtimeState.CreateOverview()));
+        api.MapGet("/overview/activity", async (HttpContext context) =>
+        {
+            var query = context.Request.Query;
+            var date = query.TryGetValue("date", out var dateValues) ? dateValues.ToString() : null;
+            if (!string.IsNullOrWhiteSpace(date) && !MessageActivityStore.TryParseDate(date, out _))
+                return Results.BadRequest(new ApiError("invalid_date", "日期格式必须是 YYYY-MM-DD。"));
+
+            var adapter = query.TryGetValue("adapter", out var adapterValues) ? adapterValues.ToString() : null;
+            var channel = query.TryGetValue("channel", out var channelValues) ? channelValues.ToString() : null;
+            var limit = query.TryGetValue("limit", out var limitValues) &&
+                        int.TryParse(limitValues.ToString(), out var parsedLimit)
+                ? parsedLimit
+                : 10;
+
+            var accounts = await botContext.GetAdapterAccountsAsync(context.RequestAborted).ConfigureAwait(false);
+            var listing = await contactDirectory.GetAsync(DirectoryKind.Groups, false, context.RequestAborted)
+                .ConfigureAwait(false);
+            var extraGroups = listing.Entries
+                .GroupBy(entry => entry.Instance, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(
+                    group => group.Key,
+                    group => (IReadOnlyList<(string Id, string? Name)>)[.. group.Select(item => (item.Id, item.Name))],
+                    StringComparer.OrdinalIgnoreCase);
+
+            var snapshot = messageActivity.Query(date, adapter, channel, limit, accounts, extraGroups);
+            return Results.Ok(snapshot);
+        });
+        api.MapGet("/overview/activity/stream", async context =>
+        {
+            context.Response.ContentType = "text/event-stream";
+            context.Response.Headers.CacheControl = "no-cache, no-transform";
+            context.Response.Headers["X-Accel-Buffering"] = "no";
+            context.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+            try
+            {
+                await messageActivity.StreamAsync(context.Response.Body, context.RequestAborted)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested) { }
+            catch (Exception error) when (error is IOException or OperationCanceledException)
+            {
+                context.Abort();
+            }
+        });
         api.MapGet("/restart-notice", (string? scope) =>
             scope is null or "plugin" or "adapter"
                 ? Results.Ok(runtimeState.CreateRestartNotice(scope))

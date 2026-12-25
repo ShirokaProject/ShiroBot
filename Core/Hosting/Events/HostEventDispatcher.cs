@@ -16,7 +16,8 @@ internal sealed class HostEventDispatcher(
     HostRuntimeState runtimeState,
     HostLogHub logHub,
     Func<bool>? showIds = null,
-    PluginRouteConfig? routePolicy = null)
+    PluginRouteConfig? routePolicy = null,
+    MessageActivityStore? messageActivity = null)
 {
     private readonly List<LoadedPluginHandle> _directMessageBroadcastHandlers = [];
 
@@ -103,6 +104,7 @@ internal sealed class HostEventDispatcher(
         MessageEvent message)
     {
         runtimeState.RecordIncomingMessage();
+        messageActivity?.RecordIncoming(message);
         // A reply that answered a subscription (e.g. confirming an owner notification) counts as handled at the
         // default priority: ordinary plugins still see it, fallbacks such as AI chat do not.
         var replied = await replySubscriptions.PublishAsync(message).ConfigureAwait(false);
@@ -404,13 +406,13 @@ internal sealed class HostEventDispatcher(
         return evt switch
         {
             MessageEvent { IsDirect: false } message =>
-                $"{Display(message.Channel.Name, message.Channel.Id, showId)} {Display(message.Member?.DisplayName ?? message.Sender.Name, message.Sender.Id, showId)}发送: {GetMessageSegments(message.Segments)}",
+                $"{Display(message.Channel.Name, message.Channel.Id, showId)} {Display(message.Member?.DisplayName ?? message.Sender.Name, message.Sender.Id, showId)}发送: {FormatMessageSegments(message.Segments)}",
             MessageEvent message =>
-                $"{Display(message.Sender.Name, message.Sender.Id, showId)}发送: {GetMessageSegments(message.Segments)}",
+                $"{Display(message.Sender.Name, message.Sender.Id, showId)}发送: {FormatMessageSegments(message.Segments)}",
             MessageEditedEvent { IsDirect: false } e =>
-                $"{Display(e.Channel.Name, e.Channel.Id, showId)} {Display(e.Member?.DisplayName ?? e.Sender.Name, e.Sender.Id, showId)}编辑消息: {GetMessageSegments(e.Segments)}",
+                $"{Display(e.Channel.Name, e.Channel.Id, showId)} {Display(e.Member?.DisplayName ?? e.Sender.Name, e.Sender.Id, showId)}编辑消息: {FormatMessageSegments(e.Segments)}",
             MessageEditedEvent e =>
-                $"{Display(e.Sender.Name, e.Sender.Id, showId)}编辑消息: {GetMessageSegments(e.Segments)}",
+                $"{Display(e.Sender.Name, e.Sender.Id, showId)}编辑消息: {FormatMessageSegments(e.Segments)}",
             MessageDeletedEvent e => $"{e.Channel.Id} 中消息 {e.MessageId} 被撤回",
             MemberJoinedEvent e => $"用户 {e.UserId} 加入 {e.Channel.Id}",
             MemberLeftEvent e => $"用户 {e.UserId} 离开 {e.Channel.Id}",
@@ -430,11 +432,15 @@ internal sealed class HostEventDispatcher(
         return string.IsNullOrWhiteSpace(name) || name == id ? id : showId ? $"{name}({id})" : name;
     }
 
-    private static string GetMessageSegments(IReadOnlyList<MessageSegment> segments)
+    internal static string FormatMessageSegments(IReadOnlyList<MessageSegment> segments)
     {
         var parts = segments.Select(segment => segment switch
         {
             TextSegment text => text.Text,
+            MarkdownSegment markdown => string.IsNullOrWhiteSpace(markdown.PlainTextFallback)
+                ? markdown.Content
+                : markdown.PlainTextFallback,
+            CardSegment card => string.IsNullOrWhiteSpace(card.Title) ? "[卡片]" : $"[卡片: {card.Title}]",
             ImageSegment image => $"[图片: {image.Uri}]",
             VideoSegment video => $"[视频: {video.Uri}]",
             AudioSegment audio => string.IsNullOrWhiteSpace(audio.Transcript)
