@@ -32,7 +32,7 @@ internal sealed record OwnerNotificationTestResult(int Sent, IReadOnlyList<strin
 /// <summary>
 ///     Direct messages to the configured owners about things they should know (updates, failures, restarts, new
 ///     sign-ins), gated by <see cref="CoreConfig.OwnerNotifications" /> and, per kind, by <see cref="CoreConfig.Notifications" />. A notification can accept quote-replies, e.g. to
-///     confirm a pending update; owner commands outside a reply can build on the same handler later.
+///     confirm a pending update.
 /// </summary>
 internal sealed class OwnerNotifier(BotContext bot, CoreConfig config)
 {
@@ -44,6 +44,25 @@ internal sealed class OwnerNotifier(BotContext bot, CoreConfig config)
     {
         return IsEnabled(kind) ? SendAsync(text, onReply, null, cancellationToken) : Task.CompletedTask;
     }
+
+    /// <summary>Answer only the requesting owner, even with push notifications off. Recheck after a restart.</summary>
+    public async Task ReplyToOwnerAsync(UserReference owner, string text, CancellationToken cancellationToken)
+    {
+        if (!bot.IsOwner(owner)) return;
+        try
+        {
+            var sent = await SendDirectAsync(owner, text, cancellationToken).ConfigureAwait(false);
+            if (!sent.IsSuccess) BotLog.Warning($"回复 Owner {owner.ToConfigString()} 失败: {sent.ErrorMessage}");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            BotLog.Warning($"回复 Owner {owner.ToConfigString()} 失败: {ex.Message}");
+        }
+    }
+
+    private Task<SentMessage> SendDirectAsync(UserReference owner, string text, CancellationToken cancellationToken) =>
+        bot.Message.SendMessageAsync(new ChannelReference(owner.InstanceId, Channel.Direct(owner.UserId)),
+            [new TextSegment(text)], cancellationToken);
 
     /// <summary>Whether notifications of this kind are sent: the master switch and the kind's own switch are on.</summary>
     public bool IsEnabled(OwnerNotificationKind kind)
@@ -99,13 +118,7 @@ internal sealed class OwnerNotifier(BotContext bot, CoreConfig config)
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                SentMessage sent;
-                using (bot.UseInstance(owner.InstanceId))
-                {
-                    sent = await bot.Message
-                        .SendDirectMessageAsync(owner.UserId, [new TextSegment(text)], cancellationToken)
-                        .ConfigureAwait(false);
-                }
+                var sent = await SendDirectAsync(owner, text, cancellationToken).ConfigureAwait(false);
 
                 sentCount++;
                 if (onReply is null || sent.Reference is not { } reference) continue;

@@ -16,6 +16,7 @@ internal sealed class AdapterInstallEndpoints(
     HostRuntimeState runtimeState,
     AdapterManager adapterManager,
     ComponentReloadCoordinator reloadCoordinator,
+    AdapterMarketplaceCache adapterMarket,
     AdapterPackageManager adapterPackages) : IHostApiEndpoints
 {
     public void Map(RouteGroupBuilder api)
@@ -29,12 +30,23 @@ internal sealed class AdapterInstallEndpoints(
 
     private async Task<IResult> MarketAsync(HttpRequest http, CancellationToken token)
     {
+        http.HttpContext.Response.Headers.CacheControl = "no-store";
         var installed = adapterPackages.List();
         var loaded = adapterManager.LoadedIds;
         var forceRefresh = http.Query.TryGetValue("refresh", out var refreshValue) &&
-                           refreshValue == "1";
-        var entries = await AdapterMarketplaceCache.Shared.GetAsync(token, forceRefresh)
-            .ConfigureAwait(false);
+                           (refreshValue == "1" || string.Equals(refreshValue, "true", StringComparison.OrdinalIgnoreCase));
+        JsonObject catalog;
+        try
+        {
+            catalog = await adapterMarket.GetCatalogAsync(token, forceRefresh).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Results.Json(new { error = "marketplace_unavailable", message = ex.Message },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+
+        var entries = catalog["adapters"]!.AsArray();
         foreach (var node in entries)
         {
             if (node is not JsonObject entry || entry["id"]?.GetValue<string>() is not { } id) continue;
@@ -51,7 +63,7 @@ internal sealed class AdapterInstallEndpoints(
             };
         }
 
-        return Results.Ok(new { adapters = entries });
+        return Results.Ok(new { adapters = entries, generatedAt = catalog["generatedAt"] ?? catalog["generated_at"] });
     }
 
     private async Task<IResult> PreviewUploadAsync(HttpRequest http, CancellationToken token)

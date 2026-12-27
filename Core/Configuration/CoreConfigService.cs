@@ -160,7 +160,7 @@ internal sealed partial class CoreConfigService(ConfigManager configManager)
             changes.Add(new("update.time", parsed.ToString("HH:mm", CultureInfo.InvariantCulture)));
         }
 
-        foreach (var key in (string[])["plugins", "adapters", "host", "skip_major", "restart_on_pending"])
+        foreach (var key in (string[])["owner_commands", "plugins", "adapters", "host", "skip_major", "restart_on_pending"])
             if (TryGetBool(update, key, out var enabled)) changes.Add(new("update." + key, enabled));
         foreach (var key in (string[])["exclude_plugins", "exclude_adapters"])
             if (TryGetStringArray(update, key, out var ids)) changes.Add(new("update." + key, NormalizeList(ids)));

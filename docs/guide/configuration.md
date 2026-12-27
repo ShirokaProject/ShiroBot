@@ -22,14 +22,15 @@ ShiroBot 使用 TOML。默认核心配置文件位于宿主程序旁的 `config.
 
 ## 自动更新
 
-自动更新的设置都在 `[update]` 表里。插件、适配器和主程序分别开关，默认都关闭；开启任意一项后，宿主每天在 `time`（默认 `02:00`）依次更新已开启的项目：
+更新设置在 `[update]` 表里。主程序、插件和适配器的定时更新分别开关，默认都关闭。开启任意一项后，宿主每天在 `time`（默认 `02:00`）依次更新已开启的项目。
 
-1. `plugins`：配置了 GitHub 仓库的已加载插件；
-2. `adapters`：在适配器市场中有新版本的已安装适配器包（跳过预发布版本，下载时校验 SHA-256）；
-3. `host`：主程序本身（与 Dashboard 中的主程序更新相同，新版本先试运行再替换，替换后自动重启）。
+1. `host` 更新主程序。新版本先试运行再替换，替换后自动重启，重启完成后继续定时更新。
+2. `plugins` 更新已加载且配置了 GitHub 仓库的插件。
+3. `adapters` 更新在适配器市场中有新版本的已安装适配器包，跳过预发布版本，下载时校验 SHA-256。
 
 ```toml
 [update]
+owner_commands = false
 host = false
 plugins = true
 exclude_plugins = ["AiChatPlugin", "MyPatchedPlugin"]
@@ -42,6 +43,7 @@ restart_on_pending = true
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
+| `owner_commands` | `false` | 同时启用 [Owner 私聊更新指令](#owner-私聊更新指令) `#更新` 和 `#更新插件` |
 | `host` | `false` | 每天自动更新主程序 |
 | `plugins` | `false` | 每天自动更新插件 |
 | `exclude_plugins` | `[]` | 不自动更新的插件 ID |
@@ -52,6 +54,19 @@ restart_on_pending = true
 | `restart_on_pending` | `true` | 有插件或适配器无法热替换，或插件热替换后旧版本程序集未能释放时，自动重启宿主 |
 
 Dashboard 的插件页和适配器页也有自动更新开关，和配置中心修改的是同一份配置。
+
+### Owner 私聊更新指令
+
+在 Dashboard 的「配置中心 → 自动更新」打开「Owner 私聊更新指令」，或在 `[update]` 下设置 `owner_commands = true`。保存后即时生效。两条指令共用这个开关，无需开启每日定时更新。
+
+| Owner 私聊发送 | 执行范围 |
+| --- | --- |
+| `#更新` | 只更新主程序。安装成功后自动重启，重启后不会接着检查插件和适配器。 |
+| `#更新插件` | 先更新已加载且配置了 GitHub 仓库的插件，再从适配器市场更新已安装的适配器包。 |
+
+请用 `owner_list` 中对应实例的账号单独发送纯文本指令。群聊、仅有 Admin 权限的账号、引用回复和带参数的消息都不会触发。指令使用固定的 `#`，无需再加插件触发前缀。
+
+指令会直接检查并安装可用更新，沿用 `exclude_plugins`、`exclude_adapters`、`skip_major` 和 `restart_on_pending` 设置。执行结果只回复发起人，即使关闭了 Owner 通知也能收到。已有更新在执行时会提示稍后再试。手动执行不占用当天的定时更新次数。
 
 ### 排除和跳过大版本
 
@@ -74,7 +89,7 @@ Dashboard 的插件页和适配器页也有自动更新开关，和配置中心�
 - 每日自动更新的结果：更新了哪些插件、适配器或主程序，哪些失败或无法热替换，以及是否自动重启。没有任何更新时不发送。主程序更新会重启宿主，通知在重启前发出。
 - 待确认的更新（控制台 `update`、`plugin update` 或插件通过 `IUpdater` 请求的更新）：引用回复这条消息「确认」执行更新、「取消」放弃，24 小时内有效；其他内容会提示正确的回复方式。只接受 Owner 的回复，任意一位 Owner 处理后其他 Owner 收到的同一条通知也随之失效。控制台的 `update confirm|cancel <id>`（主程序）和 `plugin update confirm|cancel <id>`（插件）仍然可用。
 
-关闭后宿主不再私聊 Owner，待确认的更新只能在控制台处理。
+关闭后宿主停止主动推送，待确认的更新只能在控制台处理。私聊更新指令的回复不受影响。
 
 ## 防止重复启动
 
@@ -96,6 +111,7 @@ owner_list = ["qq-work:123456789"]
 admin_list = ["qq-official:06E88C1E2090950724B8D9E8A4E097E3"]
 
 [update]
+owner_commands = false
 host = false
 plugins = false
 exclude_plugins = []
@@ -139,7 +155,7 @@ groups = [10001, 10002]
 
 账号 ID 按平台原样填写，写成字符串：QQ 号、开放平台 OpenID、Telegram 用户名等都可以，不要求是数字。
 
-`owner_list` 和 `admin_list` 供插件判断权限，不开放宿主控制台命令的私聊入口。禁用控制台输入后，仍可使用受鉴权保护的 Dashboard API 管理宿主。
+`owner_list` 和 `admin_list` 供插件判断权限。宿主只向 Owner 提供可选的[私聊更新指令](#owner-私聊更新指令)，其他控制台命令不能通过私聊执行。禁用控制台输入后，仍可使用受鉴权保护的 Dashboard API 管理宿主。
 
 ### 开发时加载独立适配器 DLL
 

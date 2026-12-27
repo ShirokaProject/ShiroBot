@@ -112,6 +112,9 @@ switch (args)
         await CoreConfigReloadVerification.RunAsync();
         return;
     }
+    case ["--owner-updates"]:
+        await OwnerUpdateCommandVerification.RunAsync();
+        return;
     case ["--toml-formatting"]:
     {
         TomlFormattingVerification.Run();
@@ -289,6 +292,7 @@ await PluginInteropVerification.VerifyAvaloniaUnloadAsync();
 RuntimeVersionBaselineVerification.Run();
 RestartNoticeVerification.Run();
 ReleaseNotesVerification.Run();
+await OwnerUpdateCommandVerification.RunAsync();
 ApiAddressVerification.Run();
 DeferredShadowCleanupVerification.Run();
 await NativeDependencyCacheVerification.RunAsync();

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using ShiroBot.SDK.Abstractions;
+using ShiroBot.SDK.Models;
 
 namespace ShiroBot.Update;
 
@@ -44,9 +45,11 @@ internal sealed class HostUpdateResume(string path)
     }
 
     /// <summary>Records a host update about to restart the host, keeping the components already staged.</summary>
-    public void BeginHostUpdate(string from, string to, string? releaseNotes = null, string? releaseUrl = null)
+    public void BeginHostUpdate(string from, string to, string? releaseNotes = null, string? releaseUrl = null,
+        UserReference? requestedBy = null)
     {
-        Save(new HostUpdateResumeState(from, to, DateTimeOffset.UtcNow, Read()?.Staged, releaseNotes, releaseUrl));
+        Save(new HostUpdateResumeState(from, to, DateTimeOffset.UtcNow, Read()?.Staged, releaseNotes, releaseUrl,
+            requestedBy));
     }
 
     /// <summary>Forgets a host update that did not happen; staged components still wait for the next restart.</summary>
@@ -110,17 +113,20 @@ internal sealed class HostUpdateResume(string path)
 /// <param name="Staged">Plugins and adapters staged for the restart.</param>
 /// <param name="ReleaseNotes">Notes of the host release being installed, sent with the success report.</param>
 /// <param name="ReleaseUrl">Page of that release.</param>
+/// <param name="RequestedBy">A host-only command replies to this owner and never continues with daily updates.</param>
 internal sealed record HostUpdateResumeState(
     string? From,
     string? To,
     DateTimeOffset StartedAt,
     IReadOnlyList<StagedComponentUpdate>? Staged = null,
     string? ReleaseNotes = null,
-    string? ReleaseUrl = null);
+    string? ReleaseUrl = null,
+    UserReference? RequestedBy = null);
 
 /// <summary>A plugin or adapter whose new version is applied by the next start.</summary>
 /// <param name="Kind"><c>plugin</c> or <c>adapter</c>.</param>
-internal sealed record StagedComponentUpdate(string Kind, string Id, string From, string To)
+internal sealed record StagedComponentUpdate(string Kind, string Id, string From, string To,
+    UserReference? RequestedBy = null)
 {
     public const string Plugin = "plugin";
     public const string Adapter = "adapter";

@@ -26,6 +26,7 @@ using ShiroBot.Hosting.Startup;
 using ShiroBot.Packages;
 using ShiroBot.Plugins;
 using ShiroBot.Plugins.Loading;
+using ShiroBot.Plugins.Marketplace;
 using ShiroBot.SDK.Plugin;
 using ShiroBot.Update;
 
@@ -78,6 +79,26 @@ internal static class UpdateIntegration
             }));
         releases.MapGet("/packages/{name}",
             (string name) => Results.File(Path.Combine(packages, Path.GetFileName(name)), "application/zip"));
+        // Model a CDN that still serves v1 at the branch URL after the market publishes v2.
+        string? marketVersion = "2.0.0";
+        var refreshKeys = new HashSet<string>();
+        releases.MapGet("/market/{kind}", (HttpRequest request, string kind) =>
+        {
+            var version = "1.0.0";
+            if (request.Query.TryGetValue("refresh", out var key))
+            {
+                if (string.IsNullOrEmpty(key) || !refreshKeys.Add(key.ToString()) ||
+                    !request.Headers.CacheControl.ToString().Contains("no-cache")) return Results.BadRequest();
+                if (marketVersion is null) return Results.StatusCode(502);
+                version = marketVersion;
+            }
+            var item = new
+            {
+                id = kind == "plugins" ? PluginId : AdapterId,
+                release = new { version, asset = new { url = releaseOrigin + "/packages/v2.zip", name = "v2.zip" } }
+            };
+            return Results.Ok(new Dictionary<string, object> { [kind] = new[] { item } });
+        });
         await releases.StartAsync();
         var originalHttp = Updater.HttpClient;
         using var releaseHttp = new HttpClient(new ReleaseRedirectHandler(releaseOrigin));
@@ -86,6 +107,39 @@ internal static class UpdateIntegration
         Console.WriteLine($"Integration artifacts: {root}");
         try
         {
+            await Scenario("market-refresh", async host =>
+            {
+                foreach (var kind in new[] { "plugins", "adapters" })
+                {
+                    var command = kind == "plugins" ? "plugin" : "adapter";
+                    var endpoint = $"{command}-market/{kind}";
+                    async Task AssertVersionAsync(string expected, bool refresh = false)
+                    {
+                        using var response = await host.Client.GetAsync(endpoint + (refresh ? "?refresh=1" : ""));
+                        response.EnsureSuccessStatusCode();
+                        var catalog = await response.Content.ReadFromJsonAsync<JsonElement>();
+                        Check(response.Headers.CacheControl?.NoStore == true &&
+                              catalog.GetProperty(kind)[0].GetProperty("release").GetProperty("version").GetString() == expected,
+                            $"{kind} did not return {expected} or allowed the browser to cache the check.");
+                    }
+
+                    await AssertVersionAsync("1.0.0");
+                    await AssertVersionAsync("2.0.0", refresh: true);
+                    marketVersion = "2.1.0";
+                    await AssertVersionAsync("2.0.0");
+                    await AssertVersionAsync("2.1.0", refresh: true);
+                    marketVersion = "2.2.0";
+                    if (kind == "plugins") await host.ConsolePluginUpdateAsync(command, "refresh");
+                    else await host.HttpServices.GetRequiredService<AdapterCommands>().HandleAsync([command, "refresh"]);
+                    await AssertVersionAsync("2.2.0");
+                    marketVersion = null;
+                    using var failure = await host.Client.GetAsync(endpoint + "?refresh=1");
+                    Check(failure.StatusCode == HttpStatusCode.ServiceUnavailable, "Refresh hid an upstream failure");
+                    await AssertVersionAsync("2.2.0");
+                    marketVersion = "2.0.0";
+                }
+                return new { bypassed_cdn = true, shared_with_console = true, preserved_cache_after_failure = true };
+            });
             await Scenario("plugin-dll-upload", async host =>
             {
                 await host.InstallOldAsync("plugins", Path.Combine(fixtureDirectory, "v1", "ShiroBot.UpdateProbe.dll"));
@@ -404,6 +458,52 @@ internal static class UpdateIntegration
                     from = "1.0.0", to = "2.0.0", hot_replaced = true, config_and_data_preserved = true,
                     already_latest = true
                 };
+            });
+            await Scenario("owner-update-commands", async host =>
+            {
+                await host.InstallOldAsync("plugins", Path.Combine(packages, "v1.zip"));
+                await host.InstallOldAsync("adapters", Path.Combine(packages, "v1.zip"));
+                var config = host.HttpServices.GetRequiredService<CoreConfig>();
+                var bot = host.HttpServices.GetRequiredService<BotContext>();
+                var adapter = new VerificationAdapter("qq");
+                bot.RegisterAdapter(adapter, "main");
+                bot.UpdateOwnerList(["main:owner"]);
+                config.OwnerNotifications = false;
+                config.HostUpdateRepository = "update-integration/host";
+                config.Update = new UpdateConfig { OwnerCommands = true, RestartOnPending = false };
+                host.Dispatcher.MarkInitialPluginsReady();
+                using var scheduler = host.HttpServices.GetRequiredService<HostUpdates>().StartScheduler();
+                await CommandAsync("#更新");
+                host.AssertPluginVersion("1.0.0");
+                host.AssertAdapterVersion("1.0.0");
+                await CommandAsync("#更新插件");
+                Check(adapter.MessageService.Messages[^1].Contains("大版本"), "Major-version guard was ignored");
+                config.Update.SkipMajor = false;
+                config.Update.Plugins = config.Update.Adapters = true;
+                host.HttpServices.GetRequiredService<HostUpdateResume>().BeginHostUpdate("0.0.1",
+                    HostSelfUpdater.CurrentVersion, requestedBy: new("main", "owner"));
+                await host.HttpServices.GetRequiredService<AutoUpdateRunner>().ResumeAsync(CancellationToken.None);
+                host.AssertPluginVersion("1.0.0");
+                host.AssertAdapterVersion("1.0.0");
+                config.Update.Plugins = config.Update.Adapters = false;
+                config.Update.ExcludePlugins = [PluginId];
+                config.Update.ExcludeAdapters = [AdapterId];
+                await CommandAsync("#更新插件");
+                host.AssertPluginVersion("1.0.0");
+                host.AssertAdapterVersion("1.0.0");
+                config.Update.ExcludePlugins = config.Update.ExcludeAdapters = [];
+                await CommandAsync("#更新插件");
+                host.AssertPluginVersion("2.0.0");
+                host.AssertAdapterVersion("2.0.0");
+                var result = adapter.MessageService.Messages[^1];
+                Check(result.Contains(PluginId) && result.Contains(AdapterId), "Incomplete command response: " + result);
+                return new { host_only = true, policies_applied = true, updated_both = true };
+
+                async Task CommandAsync(string command)
+                {
+                    await host.Dispatcher.PublishAsync(OwnerUpdateCommandVerification.Message(command));
+                    await OwnerUpdateCommandVerification.WaitForIdleAsync(scheduler);
+                }
             });
             await Scenario("plugin-console", async host =>
             {
@@ -946,6 +1046,10 @@ internal static class UpdateIntegration
         {
             if (request.RequestUri!.Host == "api.github.com")
                 request.RequestUri = new Uri(origin + "/github" + request.RequestUri.PathAndQuery);
+            else if (request.RequestUri.GetLeftPart(UriPartial.Path) == AdapterMarketplaceCache.MarketplaceUrl)
+                request.RequestUri = new Uri(origin + "/market/adapters" + request.RequestUri.Query);
+            else if (request.RequestUri.GetLeftPart(UriPartial.Path) == PluginMarketplaceCache.MarketplaceUrl)
+                request.RequestUri = new Uri(origin + "/market/plugins" + request.RequestUri.Query);
             return base.SendAsync(request, cancellationToken);
         }
     }
@@ -994,6 +1098,7 @@ internal static class UpdateIntegration
             var files = new TemporaryFileManager(settings.CacheDirectory);
             var httpServices = new ServiceCollection()
                 .AddShiroBot(settings, new HostPowerControl(() => { }), logs, files)
+                .AddSingleton(new MarketplaceClient(Updater.HttpClient))
                 .BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
             var server = httpServices.GetRequiredService<IHostedService>();
             var plugins = httpServices.GetRequiredService<PluginManager>();

@@ -14,7 +14,7 @@
 | `plugin update` | 检查已加载插件的更新；`plugin update confirm\|cancel <ID>` 执行或取消 |
 | `plugin actions` / `plugin action <插件 ID> <操作 ID>` | 列出、执行插件注册的操作 |
 | `adapter list` / `adapter market` | 显示已安装的适配器实例、浏览适配器市场 |
-| `adapter refresh` | 重新拉取适配器市场 |
+| `adapter refresh` | 跳过 24 小时缓存，重新拉取适配器市场 |
 | `adapter install <市场 ID>` | 从适配器市场安装适配器包；之后用 `adapter create` 创建实例 |
 | `adapter create <包 ID> <实例 ID>` | 创建停用的实例，编辑配置后启动 |
 | `adapter start\|stop\|reload\|config\|remove <实例 ID>` | 启动、停止、重载实例，显示其配置路径或删除实例 |
@@ -29,7 +29,7 @@
 
 进程退出时停止宿主 HTTP 服务、适配器和 Avalonia dispatcher；插件不会逐个热卸载，其程序集和剩余资源由操作系统回收。
 
-宿主命令只能从交互式控制台输入；好友私聊消息会交给插件的消息路由，不会被解释为宿主命令。`disable_console_input = true` 或 `--no-console` 会关闭交互式控制台输入。
+以上命令从交互式控制台输入。`disable_console_input = true` 或 `--no-console` 会关闭交互式控制台输入。另可为 Owner 单独开启[私聊更新指令](/guide/configuration#owner-私聊更新指令)。
 
 插件可实现 `IPluginActionProvider`，把操作同时提供给控制台与已鉴权的 Dashboard。`plugin actions` 列出插件操作，输入 `plugin action <插件 ID> <操作 ID>` 执行。带 `RequiresConfirmation` 的操作会在控制台提示确认。写法见[插件操作与控制台](/plugin/actions)。
 
@@ -79,7 +79,9 @@ Dashboard 的插件 actions 也使用同一套 active-dispatch 计数。执行�
 
 ## 插件市场
 
-`GET /api/v1/plugin-market/plugins` 从 awesome-shirobot 的 `marketplace.v1.json` 获取列表，并为每项增加 `installed`。缓存同时保存在内存和宿主 `cache/plugin-marketplace.v1.json`，有效期约 24 小时；远端失败时使用 last-known-good，不会影响宿主启动。
+`GET /api/v1/plugin-market/plugins` 和 `GET /api/v1/adapter-market/adapters` 分别读取 awesome-shirobot 的 `marketplace.v1.json` 和 `adapters.v1.json`，并为已安装的项目增加 `installed`。普通浏览可复用 24 小时内的内存缓存，插件市场还会写入 `cache/plugin-marketplace.v1.json`。
+
+Dashboard 的「检查更新」会给对应接口加上 `?refresh=1`。与控制台的 `plugin refresh`、`adapter refresh` 一样，宿主会跳过本地缓存，用唯一的请求地址重新拉取市场文件。刷新失败时接口返回 HTTP 503，普通浏览仍可使用上次成功的列表。新版本需要先由 awesome-shirobot 的市场工作流发布到 `automation/refresh-marketplace` 分支，才会出现在市场中。
 
 Dashboard 可按「适用平台」筛选插件。选择具体平台时会包含通用插件，也可以单独查看「通用插件」。插件简介下方会列出适用平台，无法判断时显示「待确认」。市场优先使用条目的 [`models` 声明](/plugin/#上架插件市场)，旧目录根据发布 DLL 的引用推断。详情中的「兼容要求」列出安装所需的实际依赖，通用插件也可能因扩展功能依赖某个平台的程序集。
 

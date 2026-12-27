@@ -18,6 +18,7 @@ internal sealed class ComponentAutoUpdater(
     HostEventDispatcher eventDispatcher,
     AdapterPackageManager adapterPackages,
     AdapterManager adapterManager,
+    AdapterMarketplaceCache marketplace,
     ComponentReloadCoordinator reloadCoordinator,
     HostRuntimeState runtimeState)
 {
@@ -27,9 +28,9 @@ internal sealed class ComponentAutoUpdater(
         var pending = new List<StagedComponentUpdate>();
         // A retained plugin already runs its new version, but the old assembly is still in memory.
         var retained = new List<string>();
-        if (config.Update.Plugins)
+        if (report.IsCommand || config.Update.Plugins)
             await UpdatePluginsAsync(report, pending, retained, cancellationToken).ConfigureAwait(false);
-        if (config.Update.Adapters)
+        if (report.IsCommand || config.Update.Adapters)
             await UpdateAdaptersAsync(report, pending, cancellationToken).ConfigureAwait(false);
         return (pending, retained);
     }
@@ -38,7 +39,7 @@ internal sealed class ComponentAutoUpdater(
     ///     Checks each staged plugin and adapter against what the restarted host is running: on its new version it
     ///     counts as updated, otherwise the replacement or the load failed and the owners are told which.
     /// </summary>
-    public void ReportStaged(AutoUpdateReport report, IReadOnlyList<StagedComponentUpdate> staged)
+    public void ReportStaged(AutoUpdateReport report, IEnumerable<StagedComponentUpdate> staged)
     {
         var plugins = pluginManager.GetLoadedPluginSnapshot();
         var adapters = adapterPackages.List();
@@ -109,7 +110,7 @@ internal sealed class ComponentAutoUpdater(
                 BotLog.Warning(result.Message);
                 runtimeState.RecommendRestart("plugin-update:" + plugin.Name, result.Message);
                 pending.Add(new StagedComponentUpdate(StagedComponentUpdate.Plugin, plugin.Name, plugin.Version,
-                    update.LatestVersion));
+                    update.LatestVersion, report.RequestedBy));
             }
             catch (Exception ex) when (!AutoUpdateRunner.IsCancellation(ex, cancellationToken))
             {
@@ -126,7 +127,7 @@ internal sealed class ComponentAutoUpdater(
         JsonArray entries;
         try
         {
-            entries = await AdapterMarketplaceCache.Shared.GetAsync(cancellationToken, true).ConfigureAwait(false);
+            entries = await marketplace.GetAsync(cancellationToken, forceRefresh: true).ConfigureAwait(false);
         }
         catch (Exception ex) when (!AutoUpdateRunner.IsCancellation(ex, cancellationToken))
         {
@@ -168,7 +169,7 @@ internal sealed class ComponentAutoUpdater(
                 {
                     BotLog.Warning($"适配器 {package.Id} 当前版本无法热替换，{probe.Version} 已暂存，将在重启宿主时替换。");
                     pending.Add(new StagedComponentUpdate(StagedComponentUpdate.Adapter, package.Id, package.Version,
-                        probe.Version));
+                        probe.Version, report.RequestedBy));
                 }
                 else if (outcome.Result!.StartError is { } startError)
                 {

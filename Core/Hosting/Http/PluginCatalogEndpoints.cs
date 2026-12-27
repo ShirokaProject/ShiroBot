@@ -8,7 +8,7 @@ using static ShiroBot.Plugins.PluginCatalog;
 
 namespace ShiroBot.Hosting.Http;
 
-internal sealed class PluginCatalogEndpoints(PluginManager pluginManager) : IHostApiEndpoints
+internal sealed class PluginCatalogEndpoints(PluginManager pluginManager, PluginMarketplaceCache pluginMarket) : IHostApiEndpoints
 {
     public void Map(RouteGroupBuilder api)
     {
@@ -17,12 +17,13 @@ internal sealed class PluginCatalogEndpoints(PluginManager pluginManager) : IHos
 
         api.MapGet("/plugin-market/plugins", async (HttpContext context) =>
         {
+            context.Response.Headers.CacheControl = "no-store";
             try
             {
                 var forceRefresh = context.Request.Query.TryGetValue("refresh", out var refreshValue) &&
                                    (refreshValue == "1" || string.Equals(refreshValue, "true",
                                        StringComparison.OrdinalIgnoreCase));
-                var marketplace = await PluginMarketplaceCache.Shared.GetAsync(
+                var marketplace = await pluginMarket.GetAsync(
                     GetMarketplaceInstalledPlugins(pluginManager),
                     context.RequestAborted,
                     forceRefresh).ConfigureAwait(false);

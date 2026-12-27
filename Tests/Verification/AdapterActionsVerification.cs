@@ -11,6 +11,7 @@ using ShiroBot.Hosting.Runtime;
 using ShiroBot.Packages;
 using ShiroBot.Plugins;
 using ShiroBot.Plugins.Loading;
+using ShiroBot.Plugins.Marketplace;
 using ShiroBot.SDK.Core;
 using ShiroBot.SDK.Models;
 using ShiroBot.Terminal;
@@ -45,7 +46,8 @@ internal static class AdapterActionsVerification
             var packages = new AdapterPackageManager(root);
             var plugins = new PluginManager(context, shared, models, runtime, logs);
             var commands = new AdapterCommands(adapters, packages, new ComponentReloadCoordinator(adapters),
-                runtime, new CommandMarkets(plugins, packages));
+                runtime, new CommandMarkets(plugins, packages,
+                    new PluginMarketplaceCache(MarketplaceClient.Shared, root), new AdapterMarketplaceCache(MarketplaceClient.Shared)));
             ConsoleOutput.ConsoleCommandOption[] Completions() => [.. commands.BuildCompletions()];
             var completions = Completions();
             foreach (var name in new[] { "adapter actions", "adapter action", "adapter actions a", "adapter action a", "adapter action a ping" })

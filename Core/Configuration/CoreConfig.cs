@@ -57,8 +57,8 @@ public class CoreConfig
         Group = "permissions", GroupLabel = "权限", GroupOrder = 30, Order = 20)]
     public string[] AdminList { get; set; } = [];
 
-    [ConfigField("每天定时更新插件、适配器和主程序。", Label = "自动更新", Type = "section", Group = "auto_update", GroupLabel = "自动更新",
-        GroupIcon = "refresh", GroupDescription = "每天定时更新插件、适配器和主程序。", GroupOrder = 25, Order = 10)]
+    [ConfigField("设置 Owner 私聊更新指令和每日定时更新。", Label = "自动更新", Type = "section", Group = "auto_update", GroupLabel = "自动更新",
+        GroupIcon = "refresh", GroupDescription = "设置 Owner 私聊更新指令和每日定时更新。", GroupOrder = 25, Order = 10)]
     public UpdateConfig Update { get; set; } = new();
 
     [ConfigField("宿主 Dashboard HTTP API 设置。", Label = "HTTP API", Type = "section", Group = "api", GroupLabel = "API",

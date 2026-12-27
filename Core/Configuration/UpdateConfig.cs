@@ -5,9 +5,13 @@ using Tomlyn.Serialization;
 
 namespace ShiroBot.Configuration;
 
-/// <summary>The <c>[update]</c> table: daily automatic updates.</summary>
+/// <summary>The <c>[update]</c> table: scheduled updates and owner commands.</summary>
 public class UpdateConfig
 {
+    [ConfigField("允许 Owner 在私聊中发送 #更新 更新主程序，或发送 #更新插件 更新插件和适配器。无需开启定时更新，沿用下方的排除、大版本和重启设置。",
+        Label = "Owner 私聊更新指令", Default = "false")]
+    public bool OwnerCommands { get; set; } = false;
+
     [ConfigField("每天在设定时间更新主程序；新版本先试运行，替换后自动重启。", Label = "自动更新主程序")]
     public bool Host { get; set; } = false;
 
@@ -32,14 +36,15 @@ public class UpdateConfig
     [ConfigField("自动更新时插件或适配器无法热替换（新版本已暂存，等待重启），或热替换后旧版本程序集未能释放时，自动重启宿主。", Label = "热更新失败时自动重启")]
     public bool RestartOnPending { get; set; } = true;
 
-    /// <summary>Whether any automatic update is on.</summary>
+    /// <summary>Whether any daily update is on. Owner commands never enable the schedule.</summary>
     [TomlIgnore]
     [JsonIgnore]
     public bool Any => Plugins || Adapters || Host;
 
     public bool SameAs(UpdateConfig other)
     {
-        return Plugins == other.Plugins && Adapters == other.Adapters && Host == other.Host &&
+        return OwnerCommands == other.OwnerCommands &&
+               Plugins == other.Plugins && Adapters == other.Adapters && Host == other.Host &&
                SkipMajor == other.SkipMajor &&
                RestartOnPending == other.RestartOnPending &&
                string.Equals(Time, other.Time, StringComparison.Ordinal) &&

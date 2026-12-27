@@ -33,7 +33,7 @@ internal sealed class AdapterCommands(
         if (string.Equals(input[1], "market", StringComparison.OrdinalIgnoreCase))
             return await markets.BuildAdapterMarketTextAsync();
         if (string.Equals(input[1], "refresh", StringComparison.OrdinalIgnoreCase))
-            return $"适配器市场已刷新，共 {(await markets.LoadAdapterMarketAsync()).Count} 个适配器。";
+            return $"适配器市场已刷新，共 {(await markets.LoadAdapterMarketAsync(forceRefresh: true)).Count} 个适配器。";
         if (input.Length < 3) return AdapterUsage;
         if (string.Equals(input[1], "install", StringComparison.OrdinalIgnoreCase))
             return await InstallAdapterFromMarketAsync(input[2]);

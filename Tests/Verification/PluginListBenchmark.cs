@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Logging;
+using ShiroBot.Components.Updates;
 using ShiroBot.Hosting.Context;
 using ShiroBot.Hosting.Http;
 using ShiroBot.Hosting.Logging;
@@ -12,6 +13,7 @@ using ShiroBot.Hosting.Runtime;
 using ShiroBot.Packages;
 using ShiroBot.Plugins;
 using ShiroBot.Plugins.Loading;
+using ShiroBot.Plugins.Marketplace;
 
 namespace ShiroBot.Verification;
 
@@ -30,7 +32,8 @@ internal static class PluginListBenchmark
         builder.Logging.ClearProviders();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         await using var app = builder.Build();
-        new PluginCatalogEndpoints(manager).Map(app.MapGroup("/api/v1"));
+        new PluginCatalogEndpoints(manager, new PluginMarketplaceCache(MarketplaceClient.Shared, fixtures))
+            .Map(app.MapGroup("/api/v1"));
         await app.StartAsync();
         // Assign settings after taking ownership so a setter failure also disposes the client.
         // ReSharper disable once UseObjectOrCollectionInitializer, ShortLivedHttpClient

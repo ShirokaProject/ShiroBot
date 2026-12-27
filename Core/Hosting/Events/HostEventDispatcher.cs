@@ -37,6 +37,7 @@ internal sealed class HostEventDispatcher(
         TaskCreationOptions.RunContinuationsAsynchronously);
 
     internal TimeSpan PriorityLevelTimeout { get; init; } = TimeSpan.FromSeconds(5);
+    internal Func<MessageEvent, bool>? TryHandleOwnerCommand { get; set; }
 
     public void RegisterPlugin(LoadedPluginHandle pluginHandle)
     {
@@ -105,6 +106,13 @@ internal sealed class HostEventDispatcher(
     {
         runtimeState.RecordIncomingMessage();
         messageActivity?.RecordIncoming(message);
+        if (message.IsDirect && TryHandleOwnerCommand?.Invoke(message) == true)
+        {
+            message.MarkHandled();
+            LogIncoming(eventName, message);
+            return;
+        }
+
         // A reply that answered a subscription (e.g. confirming an owner notification) counts as handled at the
         // default priority: ordinary plugins still see it, fallbacks such as AI chat do not.
         var replied = await replySubscriptions.PublishAsync(message).ConfigureAwait(false);
@@ -301,6 +309,15 @@ internal sealed class HostEventDispatcher(
         return [.. matches];
     }
 
+    private void LogIncoming(string eventName, BotEvent message)
+    {
+        var recordedText = $"收到{eventName} {Describe(message, true)}";
+        logHub.Record("system", "log", recordedText);
+        ConsoleOutput.WriteTerminalOnly("log", showIds?.Invoke() ?? false
+            ? recordedText
+            : $"收到{eventName} {Describe(message, false)}");
+    }
+
     /// <summary>
     ///     Runs handlers in ascending <see cref="LoadedPluginHandle.Priority" />, each priority in parallel. Once a plugin
     ///     marks the event handled, larger priorities are skipped. A priority still running after
@@ -313,12 +330,7 @@ internal sealed class HostEventDispatcher(
         Func<LoadedPluginHandle, IBotEventSubscriber, Task> dispatch,
         int handledAbove = int.MaxValue)
     {
-        var recordedText = $"收到{eventName} {Describe(message, true)}";
-        logHub.Record("system", "log", recordedText);
-        ConsoleOutput.WriteTerminalOnly("log", showIds?.Invoke() ?? false
-            ? recordedText
-            : $"收到{eventName} {Describe(message, false)}");
-
+        LogIncoming(eventName, message);
         if (handlers.Length == 0) return;
 
         var groupId = ExtractGroupId(message);

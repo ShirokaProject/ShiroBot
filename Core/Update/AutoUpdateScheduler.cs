@@ -59,6 +59,8 @@ internal sealed class AutoUpdateScheduler : IDisposable
     private string? _invalidTimeWarned;
     private int _running;
 
+    internal bool IsRunning => Volatile.Read(ref _running) != 0;
+
     public AutoUpdateScheduler(CoreConfig config, Func<CancellationToken, Task> run, string statePath,
         TimeProvider? timeProvider = null)
     {
@@ -92,32 +94,27 @@ internal sealed class AutoUpdateScheduler : IDisposable
         var now = _time.GetLocalNow();
         if (!AutoUpdateSchedule.IsDue(now, time, ReadLastRun())) return;
         if (Interlocked.Exchange(ref _running, 1) != 0) return;
-        try
+        await RunExclusiveAsync(token =>
         {
             WriteLastRun(DateOnly.FromDateTime(now.DateTime));
             BotLog.Info("开始执行每日自动更新...");
-            await _run(_stopping.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
-        {
-        }
-        catch (Exception ex)
-        {
-            BotLog.Error("自动更新失败: " + ex.Message);
-        }
-        finally
-        {
-            Volatile.Write(ref _running, 0);
-        }
+            return _run(token);
+        }).ConfigureAwait(false);
     }
 
     /// <summary>
     ///     Runs <paramref name="run" /> now, outside the schedule but never alongside a scheduled run, e.g. to finish a
     ///     run that a host update restarted.
     /// </summary>
-    public async Task RunNowAsync(Func<CancellationToken, Task> run)
+    public bool TryRunNow(Func<CancellationToken, Task> run)
     {
-        if (Interlocked.Exchange(ref _running, 1) != 0) return;
+        if (_stopping.IsCancellationRequested || Interlocked.Exchange(ref _running, 1) != 0) return false;
+        _ = RunExclusiveAsync(run);
+        return true;
+    }
+
+    private async Task RunExclusiveAsync(Func<CancellationToken, Task> run)
+    {
         try
         {
             await run(_stopping.Token).ConfigureAwait(false);

@@ -8,7 +8,8 @@ using ShiroBot.Update;
 namespace ShiroBot.Hosting.Commands;
 
 /// <summary>Both completion menus read the latest cached market lists without waiting on the network.</summary>
-internal sealed class CommandMarkets(PluginManager pluginManager, AdapterPackageManager adapterPackages)
+internal sealed class CommandMarkets(PluginManager pluginManager, AdapterPackageManager adapterPackages,
+    PluginMarketplaceCache pluginMarket, AdapterMarketplaceCache adapterMarket)
 {
     private volatile JsonArray? _adapterMarket;
 
@@ -71,16 +72,15 @@ internal sealed class CommandMarkets(PluginManager pluginManager, AdapterPackage
     /// <param name="forceRefresh">Skip the market's 24-hour cache, as plugin refresh does.</param>
     public async Task<JsonArray> LoadPluginMarketAsync(bool forceRefresh = false)
     {
-        var marketplace = await PluginMarketplaceCache.Shared.GetAsync(
+        var marketplace = await pluginMarket.GetAsync(
                 PluginCatalog.GetMarketplaceInstalledPlugins(pluginManager), CancellationToken.None, forceRefresh)
             .ConfigureAwait(false);
         return _pluginMarket = marketplace["plugins"] as JsonArray ?? [];
     }
 
-    public async Task<JsonArray> LoadAdapterMarketAsync()
+    public async Task<JsonArray> LoadAdapterMarketAsync(bool forceRefresh = false)
     {
-        return _adapterMarket =
-            await AdapterMarketplaceCache.Shared.GetAsync(CancellationToken.None).ConfigureAwait(false);
+        return _adapterMarket = await adapterMarket.GetAsync(CancellationToken.None, forceRefresh).ConfigureAwait(false);
     }
 
     /// <summary>Fills the market lists completion offers; a market that cannot be reached just offers nothing.</summary>

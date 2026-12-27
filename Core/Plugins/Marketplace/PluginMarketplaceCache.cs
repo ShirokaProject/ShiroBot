@@ -1,6 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using ShiroBot.Hosting.Runtime;
+using ShiroBot.Components.Updates;
 using ShiroBot.SDK.Abstractions;
 
 namespace ShiroBot.Plugins.Marketplace;
@@ -11,19 +11,16 @@ internal sealed record MarketplaceInstalledPlugin(
     string Version,
     bool Enabled);
 
-internal sealed class PluginMarketplaceCache
+internal sealed class PluginMarketplaceCache(MarketplaceClient client, string cacheDirectory)
 {
-    private const string MarketplaceUrl =
+    internal const string MarketplaceUrl =
         "https://raw.githubusercontent.com/ShirokaProject/awesome-shirobot/automation/refresh-marketplace/dist/marketplace.v1.json";
 
     private static readonly TimeSpan CacheDuration = TimeSpan.FromHours(24);
-    private static readonly HttpClient HttpClient = new() { Timeout = TimeSpan.FromSeconds(20) };
+    private readonly string _cachePath = Path.Combine(cacheDirectory, "plugin-marketplace.v1.json");
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
     private JsonObject? _memoryCache;
     private DateTimeOffset _memoryCachedAt;
-
-    /// <summary>The one cache the Dashboard and the console share.</summary>
-    public static PluginMarketplaceCache Shared { get; } = new();
 
     public async Task<JsonObject> GetAsync(
         IReadOnlyCollection<MarketplaceInstalledPlugin> installedPlugins,
@@ -45,8 +42,8 @@ internal sealed class PluginMarketplaceCache
             if (!forceRefresh && IsFresh(_memoryCachedAt) && _memoryCache is not null)
                 return (JsonObject)_memoryCache.DeepClone();
 
-            var diskCache = await TryReadDiskCacheAsync(cancellationToken).ConfigureAwait(false);
-            if (!forceRefresh && diskCache.Document is not null && IsFresh(diskCache.CachedAt))
+            var diskCache = forceRefresh ? default : await TryReadDiskCacheAsync(cancellationToken).ConfigureAwait(false);
+            if (diskCache.Document is not null && IsFresh(diskCache.CachedAt))
             {
                 SetMemoryCache(diskCache.Document, diskCache.CachedAt);
                 return (JsonObject)diskCache.Document.DeepClone();
@@ -54,9 +51,7 @@ internal sealed class PluginMarketplaceCache
 
             try
             {
-                using var response = await HttpClient.GetAsync(MarketplaceUrl, cancellationToken).ConfigureAwait(false);
-                response.EnsureSuccessStatusCode();
-                var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                var json = await client.GetAsync(MarketplaceUrl, forceRefresh, cancellationToken).ConfigureAwait(false);
                 var document = ParseMarketplace(json);
                 var cachedAt = DateTimeOffset.UtcNow;
                 SetMemoryCache(document, cachedAt);
@@ -67,6 +62,7 @@ internal sealed class PluginMarketplaceCache
                 !cancellationToken.IsCancellationRequested &&
                 ex is HttpRequestException or TaskCanceledException or InvalidOperationException or JsonException)
             {
+                if (forceRefresh) throw new InvalidOperationException("刷新插件市场失败: " + ex.Message, ex);
                 if (diskCache.Document is null)
                     throw new InvalidOperationException("插件市场当前不可用，且没有本地缓存。", ex);
                 BotLog.Warning("插件市场远端不可用，使用本地 last-known-good 缓存: " + ex.Message);
@@ -158,16 +154,15 @@ internal sealed class PluginMarketplaceCache
         _memoryCachedAt = cachedAt;
     }
 
-    private static async Task<(JsonObject? Document, DateTimeOffset CachedAt)> TryReadDiskCacheAsync(
+    private async Task<(JsonObject? Document, DateTimeOffset CachedAt)> TryReadDiskCacheAsync(
         CancellationToken cancellationToken)
     {
-        var cachePath = GetCachePath();
         try
         {
-            if (!File.Exists(cachePath)) return (null, DateTimeOffset.MinValue);
+            if (!File.Exists(_cachePath)) return (null, DateTimeOffset.MinValue);
 
-            var json = await File.ReadAllTextAsync(cachePath, cancellationToken).ConfigureAwait(false);
-            return (ParseMarketplace(json), File.GetLastWriteTimeUtc(cachePath));
+            var json = await File.ReadAllTextAsync(_cachePath, cancellationToken).ConfigureAwait(false);
+            return (ParseMarketplace(json), File.GetLastWriteTimeUtc(_cachePath));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException
                                        or JsonException)
@@ -177,15 +172,14 @@ internal sealed class PluginMarketplaceCache
         }
     }
 
-    private static async Task TryWriteDiskCacheAsync(string json, CancellationToken cancellationToken)
+    private async Task TryWriteDiskCacheAsync(string json, CancellationToken cancellationToken)
     {
-        var cachePath = GetCachePath();
-        var tempPath = cachePath + ".tmp-" + Guid.NewGuid().ToString("N");
+        var tempPath = _cachePath + ".tmp-" + Guid.NewGuid().ToString("N");
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(cachePath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(_cachePath)!);
             await File.WriteAllTextAsync(tempPath, json, cancellationToken).ConfigureAwait(false);
-            File.Move(tempPath, cachePath, true);
+            File.Move(tempPath, _cachePath, true);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -201,10 +195,5 @@ internal sealed class PluginMarketplaceCache
             {
             }
         }
-    }
-
-    private static string GetCachePath()
-    {
-        return Path.Combine(HostPaths.Root, "cache", "plugin-marketplace.v1.json");
     }
 }

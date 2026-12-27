@@ -72,7 +72,6 @@ internal static class HostServiceExtensions
             provider.GetRequiredService<HostRuntimeState>(), provider.GetRequiredService<HostLogHub>(),
             () => core.Showid, core.PluginRoutes, provider.GetRequiredService<MessageActivityStore>()));
         services.AddSingleton<OwnerNotifier>();
-        services.AddSingleton<OwnerNotify>(provider => provider.GetRequiredService<OwnerNotifier>().NotifyAsync);
         return services;
     }
 
