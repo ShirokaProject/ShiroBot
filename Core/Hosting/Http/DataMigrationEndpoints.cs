@@ -8,6 +8,7 @@ using ShiroBot.Hosting.Migration;
 using ShiroBot.Hosting.Runtime;
 using ShiroBot.Hosting.Startup;
 using ShiroBot.Plugins;
+using ShiroBot.Update;
 using static ShiroBot.Hosting.Http.PackageUploads;
 
 namespace ShiroBot.Hosting.Http;
@@ -25,7 +26,9 @@ internal sealed class DataMigrationEndpoints(
     public void Map(RouteGroupBuilder api)
     {
         api.MapGet("/system/data/summary", GetSummary);
+        api.MapGet("/system/data/host/{runtime}", DownloadHostAsync);
         api.MapGet("/system/data/export", ExportAsync);
+        api.MapPost("/system/data/export", ExportAsync);
         api.MapPost("/system/data/import/upload", UploadPreviewAsync);
         api.MapPost("/system/data/import/{uploadId}/confirm", ConfirmImportAsync);
         api.MapDelete("/system/data/import/pending", DiscardPending);
@@ -66,10 +69,39 @@ internal sealed class DataMigrationEndpoints(
                 bytes = summary.PluginBytes,
                 items = summary.Plugins
             },
+            host_version = HostSelfUpdater.CurrentVersion,
+            entries = summary.Files,
             total_files = summary.TotalFiles,
             total_bytes = summary.TotalBytes,
             pending_import = summary.PendingImport
         });
+    }
+
+    private static async Task<IResult> DownloadHostAsync(string runtime, HttpContext context, CancellationToken token)
+    {
+        if (runtime is not ("win-x64" or "win-arm64" or "osx-x64" or "osx-arm64" or
+            "linux-x64" or "linux-arm64" or "linux-musl-x64" or "linux-musl-arm64"))
+            return Results.BadRequest(new { error = "invalid_runtime", message = "不支持的目标平台。" });
+
+        var path = Path.GetTempFileName();
+        try
+        {
+            await Updater.DownloadMigrationHostAsync(runtime, path, token);
+            context.Response.Headers.CacheControl = "no-store";
+            return Results.File(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+                81920, FileOptions.Asynchronous | FileOptions.DeleteOnClose), "application/zip");
+        }
+        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or JsonException)
+        {
+            TryDeleteFile(path);
+            return Results.Json(new { error = "host_download_failed", message = ex is InvalidOperationException
+                ? ex.Message : "下载宿主失败，请检查 GitHub 连接或 API 限额。" }, statusCode: 502);
+        }
+        catch
+        {
+            TryDeleteFile(path);
+            throw;
+        }
     }
 
     private async Task<IResult> ExportAsync(HttpContext context, CancellationToken token)
@@ -86,7 +118,20 @@ internal sealed class DataMigrationEndpoints(
         var downloadName = DataMigrationService.CreateDefaultArchiveFileName();
         var tempArchivePath = Path.Combine(exportDir, $"{Guid.NewGuid():N}.zip");
         var paths = ResolvePaths();
-        var options = new DataExportOptions(includeConfig, includeAdapters, includePlugins);
+        HashSet<string>? selected = null;
+        if (HttpMethods.IsPost(context.Request.Method))
+        {
+            try
+            {
+                selected = await JsonSerializer.DeserializeAsync<HashSet<string>>(context.Request.Body, cancellationToken: token);
+                if (selected is null || selected.Contains(null!)) throw new JsonException();
+            }
+            catch (JsonException)
+            {
+                return Results.BadRequest(new { error = "invalid_selection", message = "文件列表无效。" });
+            }
+        }
+        var options = new DataExportOptions(includeConfig, includeAdapters, includePlugins, selected);
 
         try
         {
@@ -217,6 +262,8 @@ internal sealed class DataMigrationEndpoints(
                     },
                 contents = new
                 {
+                    entries = inspection.Files,
+                    partial = inspection.Manifest?.Partial == true,
                     has_config = inspection.HasConfig,
                     has_adapters = inspection.HasAdapters,
                     has_plugins = inspection.HasPlugins,
@@ -291,7 +338,7 @@ internal sealed class DataMigrationEndpoints(
 
             var sourceFileName = ReadUploadFileName(uploadRoot);
             var paths = ResolvePaths();
-            var options = new DataImportOptions(mode, request.PreserveApiConfig);
+            var options = new DataImportOptions(mode, request.PreserveApiConfig, request.Selected);
 
             var pending = await Task.Run(
                 () => DataMigrationService.StageImportFromArchive(paths, archivePath, options, sourceFileName,
@@ -428,5 +475,6 @@ internal sealed class DataMigrationEndpoints(
     private sealed record DataImportConfirmRequest(
         [property: JsonPropertyName("mode")] string? Mode = null,
         [property: JsonPropertyName("preserve_api_config")] bool PreserveApiConfig = false,
-        [property: JsonPropertyName("restart")] bool Restart = true);
+        [property: JsonPropertyName("restart")] bool Restart = true,
+        [property: JsonPropertyName("selected")] HashSet<string>? Selected = null);
 }

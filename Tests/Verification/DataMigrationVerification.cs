@@ -73,6 +73,21 @@ internal static class DataMigrationVerification
             if (!File.Exists(archivePath) || exported.ArchiveBytes <= 0)
                 throw new Exception("Export did not create a non-empty zip archive.");
 
+            var partialPath = Path.Combine(root, "backup", "partial.zip");
+            const string chosen = "plugins/DemoPlugin/config.toml";
+            DataMigrationService.ExportToFile(paths, partialPath, new DataExportOptions(false, Selected: [chosen]));
+            using (var portable = ZipFile.Open(partialPath, ZipArchiveMode.Update))
+                portable.CreateEntry("ShiroBot.exe");
+            var partial = DataMigrationService.InspectArchive(partialPath);
+            if (partial.Manifest?.Partial != true || partial.Files.Single().Path != chosen || partial.HasAdapters)
+                throw new Exception("Selective export included unexpected files.");
+            var staged = DataMigrationService.StageImportFromArchive(paths, archivePath,
+                new DataImportOptions(DataImportMode.Merge, Selected: [chosen]));
+            if (staged.TotalFiles != 2 || staged.HasAdapters || staged.PluginFiles != 1 ||
+                Directory.GetFiles(Path.Combine(paths.PendingImportDirectory, "payload"), "*", SearchOption.AllDirectories).Length != 2)
+                throw new Exception("Selective import staged unexpected files.");
+            DataMigrationService.DiscardPendingImport(paths);
+
             using (var zip = ZipFile.OpenRead(archivePath))
             {
                 var names = zip.Entries.Select(entry => entry.FullName).ToHashSet(StringComparer.Ordinal);
@@ -136,7 +151,7 @@ internal static class DataMigrationVerification
 
             // Unknown top-level entry
             var unknownZip = CreateCustomZip(Path.Combine(root, "unknown.zip"),
-                [("ShiroBot.exe", "binary"), ("config.toml", "showid = false\n")]);
+                [("unknown.exe", "binary"), ("config.toml", "showid = false\n")]);
             AssertThrows<InvalidOperationException>(() => DataMigrationService.InspectArchive(unknownZip));
 
             // Invalid config.toml syntax
@@ -439,6 +454,22 @@ internal static class DataMigrationVerification
                 var archiveBytes = await exportResponse.Content.ReadAsByteArrayAsync();
                 if (archiveBytes.Length == 0) throw new Exception("Export endpoint returned empty zip.");
 
+                using var invalidRuntime = await client.GetAsync("/api/v1/system/data/host/invalid");
+                if (invalidRuntime.StatusCode != HttpStatusCode.BadRequest)
+                    throw new Exception("Migration host endpoint accepted an invalid platform.");
+
+                const string selectedPath = "adapters/lagrange/sessions/account1.dat";
+                if (!summary.GetProperty("entries").EnumerateArray().Any(f =>
+                        f.GetProperty("path").GetString() == selectedPath && f.GetProperty("bytes").GetInt64() > 0))
+                    throw new Exception("Migration summary did not expose the selectable session file.");
+                using var filtered = await client.PostAsJsonAsync("/api/v1/system/data/export?config=false", new[] { selectedPath });
+                filtered.EnsureSuccessStatusCode();
+                using (var zip = new ZipArchive(await filtered.Content.ReadAsStreamAsync(), ZipArchiveMode.Read))
+                {
+                    if (zip.Entries.Count != 2 || zip.GetEntry(selectedPath) is null)
+                        throw new Exception("HTTP selective export returned unexpected entries.");
+                }
+
                 // 3. Upload preview (multipart/form-data)
                 using var multipart = new MultipartFormDataContent();
                 var fileContent = new ByteArrayContent(archiveBytes);
@@ -455,7 +486,7 @@ internal static class DataMigrationVerification
                 // 4. Confirm without restart
                 using var confirmResponse = await client.PostAsJsonAsync(
                     $"/api/v1/system/data/import/{uploadId}/confirm",
-                    new { mode = "merge", preserve_api_config = true, restart = false });
+                    new { mode = "merge", preserve_api_config = true, restart = false, selected = new[] { selectedPath } });
                 confirmResponse.EnsureSuccessStatusCode();
                 var confirmed = await confirmResponse.Content.ReadFromJsonAsync<JsonElement>();
                 if (!confirmed.GetProperty("ok").GetBoolean() ||
@@ -468,6 +499,7 @@ internal static class DataMigrationVerification
                 var summaryWithPending = await client.GetFromJsonAsync<JsonElement>("/api/v1/system/data/summary");
                 var notice = await client.GetFromJsonAsync<JsonElement>("/api/v1/restart-notice");
                 if (summaryWithPending.GetProperty("pending_import").ValueKind != JsonValueKind.Object ||
+                    summaryWithPending.GetProperty("pending_import").GetProperty("total_files").GetInt32() != 2 ||
                     !notice.GetProperty("recommended").GetBoolean())
                     throw new Exception("Pending import was not reflected in summary or restart-notice.");
 

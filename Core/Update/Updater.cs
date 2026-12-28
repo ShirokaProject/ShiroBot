@@ -515,6 +515,28 @@ public static class Updater
         return id;
     }
 
+    internal static async Task DownloadMigrationHostAsync(string runtime, string path, CancellationToken token)
+    {
+        const string repository = "ShirokaProject/ShiroBot";
+        var tag = $"v{HostSelfUpdater.CurrentVersion}";
+        var name = $"shirobot-host-{runtime}-self-contained.zip";
+        using var request = new HttpRequestMessage(HttpMethod.Get,
+            $"https://api.github.com/repos/{repository}/releases/tags/{tag}");
+        request.Headers.UserAgent.ParseAdd("ShiroBot-Updater");
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, ApiTimeout, token)
+            .ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            throw new InvalidOperationException($"GitHub 尚未发布宿主 {tag}。");
+        response.EnsureSuccessStatusCode();
+        using var release = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(token));
+        var asset = GetReleaseAssets(release.RootElement).FirstOrDefault(a => a.Name == name)
+            ?? throw new InvalidOperationException($"宿主 {tag} 没有 {runtime} 自包含包。");
+        if (!asset.Digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) || asset.Digest.Length != 71)
+            throw new InvalidOperationException("发布包缺少 SHA-256 校验信息。");
+        await DownloadFileAsync($"https://github.com/{repository}/releases/download/{tag}/{name}",
+            path, token, 256L * 1024 * 1024, asset.Digest[7..]).ConfigureAwait(false);
+    }
+
     private static async Task<GitHubRelease?> GetLatestReleaseAsync(
         string repository,
         bool includePrerelease,

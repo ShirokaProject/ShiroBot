@@ -46,11 +46,13 @@ internal sealed record DataMigrationPaths(
 internal sealed record DataExportOptions(
     bool IncludeConfig = true,
     bool IncludeAdapters = true,
-    bool IncludePlugins = true);
+    bool IncludePlugins = true,
+    HashSet<string>? Selected = null);
 
 internal sealed record DataImportOptions(
     DataImportMode Mode = DataImportMode.Replace,
-    bool PreserveApiConfig = false);
+    bool PreserveApiConfig = false,
+    HashSet<string>? Selected = null);
 
 internal sealed record DataMigrationIncludes(
     [property: JsonPropertyName("config")] bool Config,
@@ -70,7 +72,10 @@ internal sealed record DataMigrationManifest(
     [property: JsonPropertyName("host_version")] string HostVersion,
     [property: JsonPropertyName("exported_at")] DateTimeOffset ExportedAt,
     [property: JsonPropertyName("includes")] DataMigrationIncludes Includes,
-    [property: JsonPropertyName("counts")] DataMigrationCounts Counts);
+    [property: JsonPropertyName("counts")] DataMigrationCounts Counts,
+    [property: JsonPropertyName("partial")] bool Partial = false);
+
+internal sealed record MigrationFile(string Path, long Bytes);
 
 internal sealed record DataExportResult(
     string ArchivePath,
@@ -89,7 +94,8 @@ internal sealed record DataImportInspection(
     long TotalBytes,
     IReadOnlyList<string> Adapters,
     IReadOnlyList<string> Plugins,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings,
+    IReadOnlyList<MigrationFile> Files);
 
 internal sealed record PendingImportInfo(
     [property: JsonPropertyName("mode")] string Mode,
@@ -118,7 +124,8 @@ internal sealed record DataMigrationSummary(
     IReadOnlyList<string> Plugins,
     int TotalFiles,
     long TotalBytes,
-    PendingImportInfo? PendingImport);
+    PendingImportInfo? PendingImport,
+    IReadOnlyList<MigrationFile> Files);
 
 internal sealed record DataImportApplyResult(
     DataImportMode Mode,
@@ -227,7 +234,9 @@ internal static class DataMigrationService
             ExtractTopLevelNames(pluginEntries.Select(entry => entry.RelativePath)),
             totalFiles,
             totalBytes,
-            GetPendingImport(paths));
+            GetPendingImport(paths),
+            adapterEntries.Select(f => new MigrationFile(AdaptersPrefix + f.RelativePath, f.Length))
+                .Concat(pluginEntries.Select(f => new MigrationFile(PluginsPrefix + f.RelativePath, f.Length))).ToList());
     }
 
     public static PendingImportInfo? GetPendingImport(DataMigrationPaths paths)
@@ -279,6 +288,16 @@ internal static class DataMigrationService
                 ? CollectDirectoryFiles(paths.PluginDirectory, excludedPaths)
                 : [];
 
+            if (options.Selected is { } selected)
+            {
+                adapterEntries.RemoveAll(f => !selected.Contains(AdaptersPrefix + f.RelativePath));
+                pluginEntries.RemoveAll(f => !selected.Contains(PluginsPrefix + f.RelativePath));
+                if (adapterEntries.Count + pluginEntries.Count != selected.Count)
+                    throw new InvalidOperationException("所选文件已变化，请刷新后重新选择。");
+                if (!includeConfig && selected.Count == 0)
+                    throw new InvalidOperationException("请至少选择一个文件。");
+            }
+
             var configFiles = 0;
             long totalBytes = 0;
 
@@ -324,14 +343,15 @@ internal static class DataMigrationService
                     DateTimeOffset.UtcNow,
                     new DataMigrationIncludes(
                         options.IncludeConfig && includeConfig,
-                        options.IncludeAdapters,
-                        options.IncludePlugins),
+                        options.IncludeAdapters && (options.Selected is null || adapterEntries.Count > 0),
+                        options.IncludePlugins && (options.Selected is null || pluginEntries.Count > 0)),
                     new DataMigrationCounts(
                         configFiles,
                         adapterEntries.Count,
                         pluginEntries.Count,
                         configFiles + adapterEntries.Count + pluginEntries.Count,
-                        totalBytes));
+                        totalBytes),
+                    options.Selected is not null);
 
                 var manifestEntry = archive.CreateEntry(ManifestEntryName, CompressionLevel.Fastest);
                 using (var manifestStream = manifestEntry.Open())
@@ -375,6 +395,28 @@ internal static class DataMigrationService
         }
     }
 
+    private static DataImportInspection FilterImport(DataImportInspection source, DataImportOptions options)
+    {
+        if ((options.Selected is not null || source.Manifest?.Partial == true) && options.Mode != DataImportMode.Merge)
+            throw new InvalidOperationException("部分文件迁入仅支持合并模式，以保留其他本机文件。");
+        if (options.Selected is not { } selected) return source;
+        var files = source.Files.Where(f => selected.Contains(f.Path)).ToList();
+        if (files.Count != selected.Count || (!source.HasConfig && files.Count == 0))
+            throw new InvalidOperationException("请选择迁移包中有效的文件。");
+        var adapters = files.Where(f => f.Path.StartsWith(AdaptersPrefix, StringComparison.OrdinalIgnoreCase))
+            .Select(f => f.Path[AdaptersPrefix.Length..]).ToList();
+        var plugins = files.Where(f => f.Path.StartsWith(PluginsPrefix, StringComparison.OrdinalIgnoreCase))
+            .Select(f => f.Path[PluginsPrefix.Length..]).ToList();
+        return source with
+        {
+            Files = files, HasAdapters = adapters.Count > 0, HasPlugins = plugins.Count > 0,
+            AdapterFiles = adapters.Count, PluginFiles = plugins.Count,
+            Adapters = ExtractTopLevelNames(adapters), Plugins = ExtractTopLevelNames(plugins),
+            TotalFiles = files.Count + source.ConfigFiles,
+            TotalBytes = source.TotalBytes - source.Files.Sum(f => f.Bytes) + files.Sum(f => f.Bytes)
+        };
+    }
+
     public static PendingImportInfo StageImportFromArchive(
         DataMigrationPaths paths,
         string archivePath,
@@ -383,7 +425,7 @@ internal static class DataMigrationService
         CancellationToken cancellationToken = default)
     {
         var fullPath = Path.GetFullPath(archivePath);
-        var inspection = InspectArchive(fullPath);
+        var inspection = FilterImport(InspectArchive(fullPath), options);
 
         var cacheRoot = Path.GetDirectoryName(paths.PendingImportDirectory)!;
         Directory.CreateDirectory(cacheRoot);
@@ -394,7 +436,7 @@ internal static class DataMigrationService
 
         try
         {
-            ExtractValidatedArchive(fullPath, payloadDirectory, cancellationToken);
+            ExtractValidatedArchive(fullPath, payloadDirectory, options.Selected, cancellationToken);
 
             var metadata = new PendingImportInfo(
                 FormatMode(options.Mode),
@@ -432,13 +474,13 @@ internal static class DataMigrationService
         CancellationToken cancellationToken = default)
     {
         var fullPath = Path.GetFullPath(archivePath);
-        var inspection = InspectArchive(fullPath);
+        var inspection = FilterImport(InspectArchive(fullPath), options);
 
         var tempDirectory = Path.Combine(Path.GetTempPath(), "ShiroBot", "data_import_apply", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempDirectory);
         try
         {
-            ExtractValidatedArchive(fullPath, tempDirectory, cancellationToken);
+            ExtractValidatedArchive(fullPath, tempDirectory, options.Selected, cancellationToken);
             return ApplyPayload(paths, tempDirectory, options, inspection.HasConfig, inspection.HasAdapters,
                 inspection.HasPlugins);
         }
@@ -483,6 +525,7 @@ internal static class DataMigrationService
 
     private static DataImportInspection InspectOpenArchive(ZipArchive archive)
     {
+        var files = new List<MigrationFile>();
         if (archive.Entries.Count > MaxArchiveEntries)
             throw new InvalidOperationException($"迁移压缩包内文件数量超过上限（最多 {MaxArchiveEntries} 项）。");
 
@@ -507,6 +550,8 @@ internal static class DataMigrationService
                 throw new InvalidOperationException($"迁移压缩包不允许包含符号链接: {entry.FullName}");
 
             ValidateArchiveEntryPath(normalized);
+            // Portable exports also contain a launcher. Never install it through data import.
+            if (normalized is "ShiroBot" or "ShiroBot.exe") continue;
 
             if (entry.Length < 0 || entry.Length > MaxExtractedBytes - totalBytes)
                 throw new InvalidOperationException("迁移压缩包解压后体积超过上限（2 GiB）。");
@@ -551,6 +596,7 @@ internal static class DataMigrationService
                 adapterFiles++;
                 totalBytes += entry.Length;
                 adapterPaths.Add(relative);
+                files.Add(new MigrationFile(normalized, entry.Length));
                 continue;
             }
 
@@ -562,6 +608,7 @@ internal static class DataMigrationService
                 pluginFiles++;
                 totalBytes += entry.Length;
                 pluginPaths.Add(relative);
+                files.Add(new MigrationFile(normalized, entry.Length));
                 continue;
             }
 
@@ -593,12 +640,13 @@ internal static class DataMigrationService
             totalBytes,
             ExtractTopLevelNames(adapterPaths),
             ExtractTopLevelNames(pluginPaths),
-            warnings);
+            warnings, files);
     }
 
     private static void ExtractValidatedArchive(
         string archivePath,
         string destinationRoot,
+        HashSet<string>? selected,
         CancellationToken cancellationToken)
     {
         var root = Path.GetFullPath(destinationRoot);
@@ -614,6 +662,8 @@ internal static class DataMigrationService
                 throw new InvalidOperationException($"迁移压缩包不允许包含符号链接: {entry.FullName}");
 
             ValidateArchiveEntryPath(normalized);
+            // Portable exports also contain a launcher. Never install it through data import.
+            if (normalized is "ShiroBot" or "ShiroBot.exe") continue;
             if (normalized.EndsWith('/')) continue;
             if (normalized.Equals(ManifestEntryName, StringComparison.OrdinalIgnoreCase)) continue;
 
@@ -623,6 +673,9 @@ internal static class DataMigrationService
             if (normalized.StartsWith(PluginsPrefix, StringComparison.OrdinalIgnoreCase) &&
                 IsExcludedRelativePath(normalized[PluginsPrefix.Length..]))
                 continue;
+
+            if (selected is not null && !normalized.Equals(ConfigEntryName, StringComparison.OrdinalIgnoreCase)
+                && !selected.Contains(normalized)) continue;
 
             var destination = Path.GetFullPath(Path.Combine(root, normalized.Replace('/', Path.DirectorySeparatorChar)));
             if (!IsUnder(root, destination))
