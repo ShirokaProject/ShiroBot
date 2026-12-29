@@ -1,4 +1,6 @@
 using ShiroBot.Hosting.Runtime;
+using ShiroBot.Hosting.Startup;
+using ShiroBot.Update;
 
 namespace ShiroBot.Verification;
 
@@ -6,6 +8,28 @@ internal static class HostEnvironmentVerification
 {
     public static void Run()
     {
+        var options = HostOptions.Parse(["--no-console", "--supervised"]);
+        if (!options.Supervised || !options.NoConsole || HostOptions.Parse([]).Supervised)
+            throw new InvalidOperationException("Unexpected supervisor option");
+        var power = new HostPowerControl(() => { }, options.Supervised);
+        if (!power.Restart().Ok || power.ExitCode != 75)
+            throw new InvalidOperationException("Supervisor restart failed");
+        var root = Path.GetTempPath();
+        var loader = Path.Combine(root, "custom loader");
+        var target = HostSelfUpdater.ResolveTarget(loader, root, true);
+        if (target != Path.Combine(root, OperatingSystem.IsWindows() ? "ShiroBot.exe" : "ShiroBot") ||
+            HostSelfUpdater.ResolveTarget(loader, root, false) != loader)
+            throw new InvalidOperationException("Wrong update target");
+        var command = HostSelfUpdater.SelfCheckCommand(target, System.Text.Json.JsonSerializer.Serialize(new[] { loader, "a b", "" }));
+        if (command.FileName != loader || !command.ArgumentList.SequenceEqual(new[] { "a b", "", target, "--self-check" }))
+            throw new InvalidOperationException("Wrong launcher arguments");
+        try
+        {
+            HostSelfUpdater.SelfCheckCommand(target, "[]");
+            throw new InvalidOperationException("Empty launcher accepted");
+        }
+        catch (InvalidDataException) { }
+
         const string id = "0123456789abcdef0123456789abcdef";
         const int processId = 4242;
         var cases = 0;
@@ -228,7 +252,7 @@ internal static class HostEnvironmentVerification
                 key => env?.GetValueOrDefault(key), linux, processId);
             var expected = new HostExecutionEnvironment(mode, container, engine, sandbox, host, orchestrator);
             if (found != expected) throw new Exception($"Environment case {cases}: expected {expected}, got {found}");
-            if (found.IsSupervised != (container || mode is "systemd" or "android"))
+            if (found.IsSupervised != (container || mode == "systemd"))
                 throw new Exception("Incorrect restart supervision");
             cases++;
         }

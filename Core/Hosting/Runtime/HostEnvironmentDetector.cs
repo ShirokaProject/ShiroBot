@@ -11,7 +11,7 @@ internal sealed record HostExecutionEnvironment(
     string? Host = null,
     string? Orchestrator = null)
 {
-    internal bool IsSupervised => IsContainer || Mode is "systemd" or "android";
+    internal bool IsSupervised => IsContainer || Mode == "systemd";
 }
 
 /// <summary>Read-only, startup-only detection. Missing or ambiguous fingerprints stay unknown.</summary>

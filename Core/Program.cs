@@ -38,7 +38,8 @@ public static class Program
         if (DataMigrationCommand.TryRun(args)) return;
 
         await HostPowerControl.WaitForPredecessorAsync().ConfigureAwait(false);
-        var lifetime = new HostLifetime();
+        var options = HostOptions.Parse(args);
+        var lifetime = new HostLifetime(options.Supervised);
         try
         {
             using var directoryLock = AcquireDirectoryLock();
@@ -52,7 +53,7 @@ public static class Program
             {
                 await using var host = new ShiroBotHost(lifetime, logs);
                 using var signals = lifetime.ListenForShutdown();
-                await host.RunAsync(HostOptions.Parse(args)).ConfigureAwait(false);
+                await host.RunAsync(options).ConfigureAwait(false);
             }
             finally
             {

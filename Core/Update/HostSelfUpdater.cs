@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.IO.Compression;
 using System.Reflection;
+using System.Text.Json;
 using System.Runtime.InteropServices;
 using ShiroBot.Hosting.Runtime;
 using ShiroBot.SDK.Abstractions;
@@ -98,8 +99,8 @@ internal static class HostSelfUpdater
     {
         return HostEnvironmentInfo.RunMode == "docker" && UpdateDirectory is null
             ? "当前镜像不支持在面板中更新主程序，请更新镜像：docker compose pull && docker compose up -d。"
-            : HostEnvironmentInfo.RunMode == "android" && UpdateDirectory is null
-                ? "当前 Android 宿主未配置更新目录，请升级 APK。"
+            : Launcher is not null && UpdateDirectory is null
+                ? "使用外部启动器时必须配置主程序更新目录。"
                 : !IsSingleFile
                     ? "当前不是单文件发布版本，请使用 Release 发布包后再进行自更新。"
                     : string.IsNullOrWhiteSpace(Environment.ProcessPath)
@@ -155,12 +156,7 @@ internal static class HostSelfUpdater
         Func<string, CancellationToken, Task<string>> stageExecutable, HostPowerControl powerControl,
         CancellationToken cancellationToken)
     {
-        var processPath = Path.GetFullPath(Environment.ProcessPath!);
-        // Docker and Android install the replacement into SHIROBOT_HOST_UPDATE_DIR so the supervisor launches it.
-        var targetName = HostEnvironmentInfo.RunMode == "android" ? "ShiroBot" : Path.GetFileName(processPath);
-        var targetPath = UpdateDirectory is { } updateDirectory
-            ? Path.Combine(Path.GetFullPath(updateDirectory), targetName)
-            : processPath;
+        var targetPath = ResolveTarget(Environment.ProcessPath!, UpdateDirectory, Launcher is not null);
         var directory = Path.GetDirectoryName(targetPath)!;
         // Same volume as the executable, so the final move is a rename.
         var workRoot = Path.Combine(directory, ".tmp", "ShiroBot.Update", Guid.NewGuid().ToString("N"));
@@ -211,40 +207,64 @@ internal static class HostSelfUpdater
     internal static string FindReplacementExecutable(string extractRoot)
     {
         // Release packages use the canonical name; the installed executable may have been renamed.
-        var name = OperatingSystem.IsWindows() ? "ShiroBot.exe" : "ShiroBot";
+        var name = ReleaseFileName;
         return Directory.EnumerateFiles(extractRoot, name, SearchOption.AllDirectories)
                    .OrderBy(path => path.Count(ch => ch == Path.DirectorySeparatorChar))
                    .FirstOrDefault()
                ?? throw new InvalidOperationException($"更新包中没有主程序文件 {name}。");
     }
 
+    private static string? Launcher =>
+        Environment.GetEnvironmentVariable(LauncherCommandVariable) is { Length: > 0 } value ? value : null;
+
+    // A launcher owns the process image. Never replace it or derive the payload name from it.
+    internal static string ResolveTarget(string processPath, string? directory, bool launched)
+    {
+        if (directory is null)
+        {
+            if (launched) throw new InvalidOperationException("缺少主程序更新目录。");
+            return Path.GetFullPath(processPath);
+        }
+        return Path.Combine(Path.GetFullPath(directory), launched ? ReleaseFileName : Path.GetFileName(processPath));
+    }
+
+    private static string ReleaseFileName => OperatingSystem.IsWindows() ? "ShiroBot.exe" : "ShiroBot";
+
+    internal static ProcessStartInfo SelfCheckCommand(string executable, string? launcher)
+    {
+        var info = new ProcessStartInfo(executable)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        if (launcher is not null)
+        {
+            using var document = JsonDocument.Parse(launcher);
+            var args = document.RootElement;
+            if (args.ValueKind != JsonValueKind.Array || args.GetArrayLength() == 0 ||
+                args.EnumerateArray().Any(arg => arg.ValueKind != JsonValueKind.String || arg.GetString()!.Contains('\0')) ||
+                !Path.IsPathFullyQualified(args[0].GetString()!))
+                throw new InvalidDataException("需要以启动器绝对路径开头的 JSON 字符串数组。");
+            info.FileName = args[0].GetString()!;
+            for (var i = 1; i < args.GetArrayLength(); i++) info.ArgumentList.Add(args[i].GetString()!);
+            info.ArgumentList.Add(executable);
+        }
+        info.ArgumentList.Add(SelfCheckArgument);
+        return info;
+    }
+
     /// <summary>Runs <paramref name="executable" /> with <c>--self-check</c>; returns why it failed, or null.</summary>
     internal static async Task<string?> SelfCheckAsync(string executable, CancellationToken cancellationToken)
     {
-        var launcherRaw = Environment.GetEnvironmentVariable(LauncherCommandVariable);
         ProcessStartInfo startInfo;
-        if (!string.IsNullOrWhiteSpace(launcherRaw))
+        try
         {
-            var parts = launcherRaw.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-            startInfo = new ProcessStartInfo(parts[0])
-            {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            for (var i = 1; i < parts.Length; i++) startInfo.ArgumentList.Add(parts[i]);
-            startInfo.ArgumentList.Add(executable);
-            startInfo.ArgumentList.Add(SelfCheckArgument);
+            startInfo = SelfCheckCommand(executable, Launcher);
         }
-        else
+        catch (Exception ex) when (ex is JsonException or InvalidDataException)
         {
-            startInfo = new ProcessStartInfo(executable)
-            {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            startInfo.ArgumentList.Add(SelfCheckArgument);
+            return $"启动器配置无效 ({LauncherCommandVariable}): {ex.Message}";
         }
         startInfo.Environment.Remove(HostPowerControl.WaitForPidVariable);
         using var process = new Process();
@@ -326,19 +346,14 @@ internal static class HostSelfUpdater
     public static void CleanupPrevious()
     {
         if (!IsSingleFile) return;
-        if (HostEnvironmentInfo.RunMode == "android" && UpdateDirectory is { } updateDirectory)
-        {
-            try { File.Delete(Path.Combine(Path.GetFullPath(updateDirectory), "ShiroBot" + PreviousSuffix)); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-            return;
-        }
+        if (Launcher is not null && UpdateDirectory is null) return;
         var processPath = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(processPath)) return;
         try
         {
-            File.Delete(processPath + PreviousSuffix);
+            File.Delete(ResolveTarget(processPath, UpdateDirectory, Launcher is not null) + PreviousSuffix);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
         }
     }

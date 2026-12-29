@@ -14,9 +14,9 @@ internal sealed class HostLifetime
 {
     private readonly TaskCompletionSource<ShutdownReason> _shutdown = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    public HostLifetime()
+    public HostLifetime(bool supervised = false)
     {
-        PowerControl = new HostPowerControl(RequestShutdown);
+        PowerControl = new HostPowerControl(RequestShutdown, supervised);
     }
 
     public HostPowerControl PowerControl { get; }
