@@ -33,6 +33,7 @@ internal static class HostSelfUpdater
     private const string PreviousSuffix = ".old";
     internal const string SelfCheckArgument = "--self-check";
     internal const string UpdateDirectoryVariable = "SHIROBOT_HOST_UPDATE_DIR";
+    internal const string LauncherCommandVariable = "SHIROBOT_HOST_LAUNCHER";
     private static readonly TimeSpan SelfCheckTimeout = TimeSpan.FromMinutes(1);
     private static readonly SemaphoreSlim ApplyGate = new(1, 1);
 
@@ -97,11 +98,13 @@ internal static class HostSelfUpdater
     {
         return HostEnvironmentInfo.RunMode == "docker" && UpdateDirectory is null
             ? "当前镜像不支持在面板中更新主程序，请更新镜像：docker compose pull && docker compose up -d。"
-            : !IsSingleFile
-                ? "当前不是单文件发布版本，请使用 Release 发布包后再进行自更新。"
-                : string.IsNullOrWhiteSpace(Environment.ProcessPath)
-                    ? "无法确定当前主程序的文件路径。"
-                    : null;
+            : HostEnvironmentInfo.RunMode == "android" && UpdateDirectory is null
+                ? "当前 Android 宿主未配置更新目录，请升级 APK。"
+                : !IsSingleFile
+                    ? "当前不是单文件发布版本，请使用 Release 发布包后再进行自更新。"
+                    : string.IsNullOrWhiteSpace(Environment.ProcessPath)
+                        ? "无法确定当前主程序的文件路径。"
+                        : null;
     }
 
     /// <summary>Downloads and installs <paramref name="assetDownloadUrl" />, then restarts the host.</summary>
@@ -153,9 +156,10 @@ internal static class HostSelfUpdater
         CancellationToken cancellationToken)
     {
         var processPath = Path.GetFullPath(Environment.ProcessPath!);
-        // The image's /app is discarded with the container, so Docker installs onto the data volume.
+        // Docker and Android install the replacement into SHIROBOT_HOST_UPDATE_DIR so the supervisor launches it.
+        var targetName = HostEnvironmentInfo.RunMode == "android" ? "ShiroBot" : Path.GetFileName(processPath);
         var targetPath = UpdateDirectory is { } updateDirectory
-            ? Path.Combine(Path.GetFullPath(updateDirectory), Path.GetFileName(processPath))
+            ? Path.Combine(Path.GetFullPath(updateDirectory), targetName)
             : processPath;
         var directory = Path.GetDirectoryName(targetPath)!;
         // Same volume as the executable, so the final move is a rename.
@@ -217,13 +221,31 @@ internal static class HostSelfUpdater
     /// <summary>Runs <paramref name="executable" /> with <c>--self-check</c>; returns why it failed, or null.</summary>
     internal static async Task<string?> SelfCheckAsync(string executable, CancellationToken cancellationToken)
     {
-        var startInfo = new ProcessStartInfo(executable)
+        var launcherRaw = Environment.GetEnvironmentVariable(LauncherCommandVariable);
+        ProcessStartInfo startInfo;
+        if (!string.IsNullOrWhiteSpace(launcherRaw))
         {
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-        startInfo.ArgumentList.Add(SelfCheckArgument);
+            var parts = launcherRaw.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            startInfo = new ProcessStartInfo(parts[0])
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            for (var i = 1; i < parts.Length; i++) startInfo.ArgumentList.Add(parts[i]);
+            startInfo.ArgumentList.Add(executable);
+            startInfo.ArgumentList.Add(SelfCheckArgument);
+        }
+        else
+        {
+            startInfo = new ProcessStartInfo(executable)
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            startInfo.ArgumentList.Add(SelfCheckArgument);
+        }
         startInfo.Environment.Remove(HostPowerControl.WaitForPidVariable);
         using var process = new Process();
         process.StartInfo = startInfo;
@@ -304,6 +326,12 @@ internal static class HostSelfUpdater
     public static void CleanupPrevious()
     {
         if (!IsSingleFile) return;
+        if (HostEnvironmentInfo.RunMode == "android" && UpdateDirectory is { } updateDirectory)
+        {
+            try { File.Delete(Path.Combine(Path.GetFullPath(updateDirectory), "ShiroBot" + PreviousSuffix)); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            return;
+        }
         var processPath = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(processPath)) return;
         try

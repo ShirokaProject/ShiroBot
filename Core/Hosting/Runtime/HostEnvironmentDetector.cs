@@ -11,7 +11,7 @@ internal sealed record HostExecutionEnvironment(
     string? Host = null,
     string? Orchestrator = null)
 {
-    internal bool IsSupervised => IsContainer || Mode == "systemd";
+    internal bool IsSupervised => IsContainer || Mode is "systemd" or "android";
 }
 
 /// <summary>Read-only, startup-only detection. Missing or ambiguous fingerprints stay unknown.</summary>
@@ -28,6 +28,9 @@ internal static partial class HostEnvironmentDetector
         var genericContainer = IsTrue(environment("DOTNET_RUNNING_IN_CONTAINER")) ||
                                IsTrue(environment("DOTNET_RUNNING_IN_CONTAINERS"));
         if (!linux) return new HostExecutionEnvironment(genericContainer ? "container" : "native", genericContainer);
+
+        if (!string.IsNullOrWhiteSpace(environment("SHIROBOT_ANDROID_RELEASE")))
+            return new HostExecutionEnvironment("android", false);
 
         // These optional declarations cover managers whose identifying VM files are not exposed
         // to the container. They are allowlisted, not interpreted as paths or shell commands.

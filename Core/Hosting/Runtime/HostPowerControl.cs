@@ -40,6 +40,7 @@ internal sealed partial class HostPowerControl(Action requestShutdown)
             : environment.Mode switch
             {
                 "systemd" => "ShiroBot 正在关闭。若服务配置了 Restart=always 会被重新启动，彻底停止请使用 systemctl stop。",
+                "android" => "ShiroBot 正在关闭。",
                 _ => "ShiroBot 正在关闭。"
             });
     }
@@ -51,14 +52,19 @@ internal sealed partial class HostPowerControl(Action requestShutdown)
         var environment = HostEnvironmentInfo.ExecutionEnvironment;
         if (environment.IsSupervised)
         {
-            // A process supervised by Docker or systemd must not spawn its own successor: the
-            // supervisor would kill it with the container/unit. Exit and let the supervisor restart.
+            // A process supervised by Docker, systemd, or the Android host service must not spawn its own
+            // successor: exit with EX_TEMPFAIL (75) and let the supervisor restart it cleanly.
             ExitCode = SupervisedRestartExitCode;
-            BotLog.Warning($"收到重启请求，进程将退出并由 {(environment.IsContainer ? "容器管理器" : "systemd")} 重新启动...");
+            var managerName = environment.IsContainer ? "容器管理器"
+                : environment.Mode == "android" ? "Android 宿主服务"
+                : "systemd";
+            BotLog.Warning($"收到重启请求，进程将退出并由 {managerName} 重新启动...");
             ScheduleShutdown();
             return new HostPowerResult(true, environment.IsContainer
                 ? "ShiroBot 正在重启。容器需要配置重启策略（如 restart: unless-stopped）才会自动重新启动。"
-                : "ShiroBot 正在重启。服务需要配置 Restart=on-failure 或 always 才会自动重新启动。");
+                : environment.Mode == "android"
+                    ? "ShiroBot 正在重启，请稍候自动重新连接。"
+                    : "ShiroBot 正在重启。服务需要配置 Restart=on-failure 或 always 才会自动重新启动。");
         }
 
         var processPath = Environment.ProcessPath;

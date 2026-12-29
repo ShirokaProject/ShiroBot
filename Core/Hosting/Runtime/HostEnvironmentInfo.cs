@@ -76,6 +76,12 @@ internal static class HostEnvironmentInfo
 
     private static string DescribeOperatingSystem()
     {
+        // The Android launcher hosts a Linux musl runtime, which only sees the kernel.
+        if (OperatingSystem.IsLinux() &&
+            NonEmpty(Environment.GetEnvironmentVariable("SHIROBOT_ANDROID_RELEASE")) is { } android &&
+            NonEmpty(Environment.GetEnvironmentVariable("SHIROBOT_ANDROID_KERNEL")) is { } kernel)
+            return $"Android {android} (Linux {kernel})";
+
         if (OperatingSystem.IsLinux())
             try
             {

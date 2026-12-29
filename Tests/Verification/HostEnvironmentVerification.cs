@@ -10,6 +10,15 @@ internal static class HostEnvironmentVerification
         const int processId = 4242;
         var cases = 0;
         Check("native", false);
+        Check("android", false, env: new Dictionary<string, string> { ["SHIROBOT_ANDROID_RELEASE"] = "15" });
+        Check("android", false, env: new Dictionary<string, string>
+        {
+            ["SHIROBOT_ANDROID_RELEASE"] = "15", ["DOTNET_RUNNING_IN_CONTAINER"] = "true"
+        });
+        foreach (var release in new[] { "", " ", "\t" })
+            Check("native", false, env: new Dictionary<string, string> { ["SHIROBOT_ANDROID_RELEASE"] = release });
+        Check("native", false, env: new Dictionary<string, string> { ["SHIROBOT_ANDROID_RELEASE"] = "15" },
+            linux: false);
         Check("native", false, env: new Dictionary<string, string> { ["INVOCATION_ID"] = id });
         Check("native", false,
             env: new Dictionary<string, string> { ["INVOCATION_ID"] = "unit", ["SYSTEMD_EXEC_PID"] = "4242" });
@@ -219,7 +228,7 @@ internal static class HostEnvironmentVerification
                 key => env?.GetValueOrDefault(key), linux, processId);
             var expected = new HostExecutionEnvironment(mode, container, engine, sandbox, host, orchestrator);
             if (found != expected) throw new Exception($"Environment case {cases}: expected {expected}, got {found}");
-            if (found.IsSupervised != (container || mode == "systemd"))
+            if (found.IsSupervised != (container || mode is "systemd" or "android"))
                 throw new Exception("Incorrect restart supervision");
             cases++;
         }
