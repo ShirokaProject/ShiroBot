@@ -1,6 +1,6 @@
 # Avalonia 图片渲染
 
-ShiroBot 在宿主默认加载上下文中统一提供 Avalonia 12.1、SkiaSharp 和 HarfBuzzSharp。Avalonia 控件渲染契约和编译支持由 `ShiroBot.SDK` 提供，插件不应携带另一套运行时副本。
+ShiroBot 在宿主默认加载上下文中统一提供 Avalonia 12.2、SkiaSharp 和 HarfBuzzSharp。Avalonia 控件渲染契约和编译支持由 `ShiroBot.SDK` 提供，插件不应携带另一套运行时副本。
 
 ## 引用包
 
@@ -84,6 +84,10 @@ public partial class HelloCard : UserControl
 
 ## 渲染并发送
 
+固定布局建议使用上面的编译期 AXAML 控件，按请求传入新的 `DataContext`。字符串 `RenderPngAsync` 适合运行时才能确定布局的场景，每次调用都需要加载 AXAML。
+
+当适配器与宿主共享文件系统、支持 `file://` 且在 `ReplyAsync` 完成前已读完文件时，可以直接发送临时文件 URI，避免创建 PNG 字节数组和 Base64 字符串：
+
 ```csharp
 using HelloPlugin.Views;
 using ShiroBot.AvaloniaSdk;
@@ -105,15 +109,28 @@ private async Task HandleCardAsync(MessageEvent message)
         Description = "由 Avalonia Headless 渲染的插件卡片"
     };
 
-    var png = await Context.RenderControlPngAsync<HelloCard>(viewModel);
-    var image = new ImageSegment(
-        "base64://" + Convert.ToBase64String(png));
-
-    await Context.Message.ReplyAsync(message, image);
+    var uri = await Context.RenderControlPngToFileUriAsync<HelloCard>(viewModel);
+    try
+    {
+        await Context.Message.ReplyAsync(message, new ImageSegment(uri));
+    }
+    finally
+    {
+        File.Delete(new Uri(uri).LocalPath);
+    }
 }
 ```
 
+远端适配器或延迟读取文件的适配器需要按其协议选择传输方式。例如，支持 `base64://` 时可以使用：
+
+```csharp
+var png = await Context.RenderControlPngAsync<HelloCard>(viewModel);
+await Context.Message.ReplyAsync(message, new ImageSegment("base64://" + Convert.ToBase64String(png)));
+```
+
 `RenderControlPngAsync<TView>` 会在 Avalonia UI 线程创建控件并设置 `DataContext`。不要在插件工作线程直接创建或操作 Avalonia 控件。
+
+宿主在后台编码 PNG。同尺寸、同 DPI 的位图可以复用，空闲约 15 秒后释放。最多同时使用 3 张位图，使用中与缓存的原始像素共享预算（运行时可用内存的 1/16，限制在 12～36 MiB）。单张超出预算时独占渲染且不缓存。预算不包括编码结果、控件和字体等内存。PNG 压缩策略可能随版本或平台变化，请按解码后的像素校验画面。
 
 ## 主题与尺寸
 

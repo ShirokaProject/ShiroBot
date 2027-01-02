@@ -17,6 +17,8 @@ internal sealed class AvaloniaHostBootstrapper : IDisposable
     private readonly CancellationTokenSource _shutdownCts = new();
 
     private readonly Thread _uiThread;
+    private readonly RenderFramePool _frames = new();
+    internal static RenderFramePool? Frames => _current?._frames;
     private bool _disposed;
     private IdleFontCache? _fontCache;
 
@@ -33,6 +35,7 @@ internal sealed class AvaloniaHostBootstrapper : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _frames.Dispose();
 
         try
         {

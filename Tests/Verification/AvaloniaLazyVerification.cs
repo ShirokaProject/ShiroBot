@@ -48,6 +48,7 @@ internal static class AvaloniaLazyVerification
         var again = await eager.RenderPngAsync(axaml, ct: CancellationToken.None);
         if (!hash.AsSpan().SequenceEqual(SHA256.HashData(again)))
             throw new Exception("Lazy initialization changed rendering.");
+        await AvaloniaFrameVerification.RunAsync(renderer);
         AvaloniaIntegration.Shutdown();
         Console.WriteLine(
             $"PASS lazy preparation, pre-render bitmap decoding, cancellation, eight concurrent first renders, eager API compatibility; PNG SHA256={Convert.ToHexString(hash)}");

@@ -27,12 +27,10 @@ internal sealed class AxamlRenderer : IAvaloniaRenderContext
     private static readonly SemaphoreSlim DrawGate = new(1, 1);
     // One permit per MiB of raw pixels. Charge at least one worker's share for small images.
     // An oversized image can still render, but must have the entire budget to itself.
-    private const int BudgetMiB = 36;
-    private static readonly int MinimumCharge = BudgetMiB / Math.Clamp(Environment.ProcessorCount, 1, 3);
-    private static readonly ConcurrencyLimiter Frames = new(new ConcurrencyLimiterOptions
+    private static readonly ConcurrencyLimiter FrameBudget = new(new ConcurrencyLimiterOptions
     {
-        PermitLimit = BudgetMiB,
-        QueueLimit = BudgetMiB // Only the holder of DrawGate can wait for pixels.
+        PermitLimit = RenderFramePool.BudgetMiB,
+        QueueLimit = RenderFramePool.BudgetMiB // Only the holder of DrawGate can wait for pixels.
     });
 
     public Task<byte[]> RenderPngAsync(
@@ -136,6 +134,8 @@ internal sealed class AxamlRenderer : IAvaloniaRenderContext
         if (!IsFinitePositive(dpi)) throw new ArgumentOutOfRangeException(nameof(dpi), "DPI 必须为有限正数。");
 
         RenderTargetBitmap? frame = null;
+        RenderFramePool? pool = null;
+        var reusable = false;
         RateLimitLease? lease = null;
         try
         {
@@ -154,11 +154,17 @@ internal sealed class AxamlRenderer : IAvaloniaRenderContext
             if (Dispatcher.UIThread.CheckAccess())
                 await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
             ct.ThrowIfCancellationRequested();
-            return save(frame!);
+            var result = save(frame!);
+            reusable = true;
+            return result;
         }
         finally
         {
-            try { frame?.Dispose(); }
+            try
+            {
+                if (pool is null) frame?.Dispose();
+                else if (frame is not null) pool.Return(frame, reusable);
+            }
             finally { lease?.Dispose(); }
         }
 
@@ -210,8 +216,8 @@ internal sealed class AxamlRenderer : IAvaloniaRenderContext
                 var renderScale = dpi / 96d;
                 var pixelWidth = checked((int)Math.Ceiling(finalWidth * renderScale));
                 var pixelHeight = checked((int)Math.Ceiling(finalHeight * renderScale));
-                var mib = Math.Ceiling((double)pixelWidth * pixelHeight * 4 / (1024 * 1024));
-                lease = await Frames.AcquireAsync((int)Math.Clamp(mib, MinimumCharge, BudgetMiB), ct);
+                var pixels = new PixelSize(pixelWidth, pixelHeight);
+                lease = await FrameBudget.AcquireAsync(RenderFramePool.Charge(pixels), ct);
                 if (!lease.IsAcquired) throw new InvalidOperationException("无法分配渲染位图预算。");
                 Dispatcher.UIThread.VerifyAccess();
                 ct.ThrowIfCancellationRequested();
@@ -233,9 +239,10 @@ internal sealed class AxamlRenderer : IAvaloniaRenderContext
 
                 // 直接按目标 DPI 渲染，而不是 96 DPI 排版后用 Viewbox 放大：
                 // ImageBrush 等画刷会按排版尺寸先栅格化，Viewbox 放大后头像、图标会糊成马赛克。
-                frame = new RenderTargetBitmap(
-                    new PixelSize(pixelWidth, pixelHeight),
-                    new Vector(dpi, dpi));
+                pool = AvaloniaHostBootstrapper.Frames;
+                var resolution = new Vector(dpi, dpi);
+                frame = pool?.Rent(pixels, resolution) ?? new RenderTargetBitmap(pixels, resolution);
+                // Render opens a clearing drawing context, including for transparent controls.
                 frame.Render(host);
             }
             finally
@@ -285,6 +292,8 @@ internal sealed class AxamlRenderer : IAvaloniaRenderContext
 
     private static byte[] SavePngBytes(RenderTargetBitmap frame)
     {
+        if (SkiaPngEncoder.TryEncode(frame) is { } encoded) return encoded;
+
         // The reader runs after Save, so synchronous writes must never pause for it.
         var pipe = new Pipe(OutputBufferOptions);
         try
@@ -311,9 +320,9 @@ internal sealed class AxamlRenderer : IAvaloniaRenderContext
         var path = Path.Combine(TempRoot, $"{Guid.NewGuid():N}.png");
         try
         {
-            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1))
+            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 16384))
             {
-                frame.Save(stream, PngOptions);
+                if (!SkiaPngEncoder.TryWrite(frame, stream, ct)) frame.Save(stream, PngOptions);
             }
 
             ct.ThrowIfCancellationRequested();
