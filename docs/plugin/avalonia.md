@@ -84,7 +84,19 @@ public partial class HelloCard : UserControl
 
 ## 渲染并发送
 
-固定布局建议使用上面的编译期 AXAML 控件，按请求传入新的 `DataContext`。字符串 `RenderPngAsync` 适合运行时才能确定布局的场景，每次调用都需要加载 AXAML。
+固定布局可以使用上面的编译期 AXAML 控件。需要独立发布或热更新布局时，也可以把 AXAML 作为普通文本交给宿主，在运行时编译：
+
+```csharp
+const string card = """
+    <TextBlock xmlns="https://github.com/avaloniaui"
+               Width="360" Height="64" FontSize="22" Text="{Binding}"/>
+    """;
+var png = await Context.Render!.RenderPngAsync(card, "今日排行榜");
+```
+
+`RenderPngAsync`、`RenderPngFromFileAsync` 和 `RenderPngToFileUriAsync` 共享宿主进程内的模板缓存。**保持 AXAML 文本不变，通过 `DataContext` 传入不同的数据**。每次渲染创建独立控件树和名称作用域。文件入口每次读取文件，内容改变后使用新模板，连空格变化也会影响缓存命中。
+
+宿主按最近使用顺序保留最多 32 个模板。超过 32,768 个 UTF-16 代码单元、包含 `x:Class` 或自定义 CLR 命名空间的模板走原始加载路径。插件卸载或宿主关闭时清空缓存。缓存不会跨版本保存生成的代码；升级后仍需保证模板使用的 Avalonia 控件、属性和资源可用。
 
 当适配器与宿主共享文件系统、支持 `file://` 且在 `ReplyAsync` 完成前已读完文件时，可以直接发送临时文件 URI，避免创建 PNG 字节数组和 Base64 字符串：
 
@@ -130,7 +142,11 @@ await Context.Message.ReplyAsync(message, new ImageSegment("base64://" + Convert
 
 `RenderControlPngAsync<TView>` 会在 Avalonia UI 线程创建控件并设置 `DataContext`。不要在插件工作线程直接创建或操作 Avalonia 控件。
 
-宿主在后台编码 PNG。同尺寸、同 DPI 的位图可以复用，空闲约 15 秒后释放。最多同时使用 3 张位图，使用中与缓存的原始像素共享预算（运行时可用内存的 1/16，限制在 12～36 MiB）。单张超出预算时独占渲染且不缓存。预算不包括编码结果、控件和字体等内存。PNG 压缩策略可能随版本或平台变化，请按解码后的像素校验画面。
+宿主在后台编码 PNG。同尺寸、同 DPI 的位图可以复用。空闲约 750 毫秒后最多保留最近使用的一张位图（不超过 12 MiB），约 4 秒后释放全部空闲位图。进程常驻内存不一定同步下降。
+
+使用中与缓存的原始像素共享预算，默认取运行时可用内存的 1/16，限制在 12～24 MiB。可在宿主启动前设置环境变量 `SHIROBOT_RENDER_BUDGET_MIB` 调整上限（整数 12～36，非法值使用默认值）。例如 1440 × 1920 位图约占 10.55 MiB，预算为 12、24、36 MiB 时分别最多同时处理 1、2、3 张，实际并发还受可用处理器数量限制。单张超出预算时独占渲染且不缓存。预算不包括编码结果、控件和字体等内存。
+
+PNG 压缩策略可能随版本或平台变化，请按解码后的像素校验画面。
 
 ## 主题与尺寸
 

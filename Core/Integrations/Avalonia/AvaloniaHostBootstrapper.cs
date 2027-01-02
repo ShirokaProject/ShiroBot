@@ -19,6 +19,8 @@ internal sealed class AvaloniaHostBootstrapper : IDisposable
     private readonly Thread _uiThread;
     private readonly RenderFramePool _frames = new();
     internal static RenderFramePool? Frames => _current?._frames;
+    private readonly AxamlTemplateCache _templates = new();
+    internal static AxamlTemplateCache? Templates => _current?._templates;
     private bool _disposed;
     private IdleFontCache? _fontCache;
 
@@ -112,6 +114,7 @@ internal sealed class AvaloniaHostBootstrapper : IDisposable
         }
         finally
         {
+            _templates.Clear();
             _fontCache?.Dispose();
         }
     }

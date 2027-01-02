@@ -118,6 +118,7 @@ public static class AvaloniaIntegration
 
     internal static int ReleasePropertyCaches(Assembly assembly)
     {
+        AvaloniaHostBootstrapper.Templates?.Clear();
         Type[] types;
         try
         {

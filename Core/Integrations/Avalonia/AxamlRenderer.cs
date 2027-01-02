@@ -5,7 +5,6 @@ using System.Threading.RateLimiting;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
-using Avalonia.Markup.Xaml;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
@@ -42,21 +41,7 @@ internal sealed class AxamlRenderer : IAvaloniaRenderContext
         if (string.IsNullOrWhiteSpace(axaml)) throw new ArgumentException("AXAML 文本不能为空。", nameof(axaml));
 
         var opts = options ?? AxamlRenderOptions.Default;
-        return RenderInternalAsync(
-            () =>
-            {
-                if (AvaloniaRuntimeXamlLoader.Load(axaml) is not Control control)
-                    throw new InvalidOperationException(
-                        "AXAML 顶层节点必须是 Avalonia.Controls.Control 的子类。");
-
-                if (dataContext is not null) control.DataContext = dataContext;
-
-                return control;
-            },
-            opts.Dpi,
-            opts.Theme,
-            SavePngBytes,
-            ct);
+        return RenderInternalAsync(() => CreateControl(axaml, dataContext), opts.Dpi, opts.Theme, SavePngBytes, ct);
     }
 
     public async Task<byte[]> RenderPngFromFileAsync(
@@ -79,13 +64,15 @@ internal sealed class AxamlRenderer : IAvaloniaRenderContext
     {
         if (string.IsNullOrWhiteSpace(axaml)) throw new ArgumentException("AXAML 文本不能为空。", nameof(axaml));
         var opts = options ?? AxamlRenderOptions.Default;
-        return await RenderInternalAsync(() =>
-        {
-            if (AvaloniaRuntimeXamlLoader.Load(axaml) is not Control control)
-                throw new InvalidOperationException("AXAML 顶层节点必须是 Control。");
-            if (dataContext is not null) control.DataContext = dataContext;
-            return control;
-        }, opts.Dpi, opts.Theme, frame => SavePngFile(frame, ct), ct).ConfigureAwait(false);
+        return await RenderInternalAsync(() => CreateControl(axaml, dataContext), opts.Dpi, opts.Theme,
+            frame => SavePngFile(frame, ct), ct).ConfigureAwait(false);
+    }
+
+    private static Control CreateControl(string axaml, object? dataContext)
+    {
+        var control = AvaloniaHostBootstrapper.Templates?.Create(axaml) ?? AxamlTemplateCache.LoadDirect(axaml);
+        if (dataContext is not null) control.DataContext = dataContext;
+        return control;
     }
 
     public Task<byte[]> RenderControlPngAsync<TControl>(

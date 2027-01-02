@@ -81,6 +81,21 @@ internal static class AvaloniaFrameVerification
         using var pool = new RenderFramePool(clock, () => pressure);
         var size = new PixelSize(50, 40);
         var dpi = new Vector(96, 96);
+        if (RenderFramePool.Capacity >= 2)
+        {
+            var extra = pool.Rent(size, dpi);
+            var recent = pool.Rent(size, dpi);
+            pool.Return(extra, true);
+            pool.Return(recent, true);
+            clock.Now += TimeSpan.FromSeconds(1);
+            pool.Trim();
+            var hot = pool.Rent(size, dpi);
+            var replacement = pool.Rent(size, dpi);
+            if (!ReferenceEquals(hot, recent) || ReferenceEquals(extra, replacement))
+                throw new Exception("After a burst only the most recent bitmap should remain.");
+            pool.Return(hot, true);
+            pool.Return(replacement, false);
+        }
         var first = pool.Rent(size, dpi);
         pool.Return(first, true);
         var second = pool.Rent(size, dpi);
@@ -89,7 +104,7 @@ internal static class AvaloniaFrameVerification
         var scaled = pool.Rent(size, new Vector(192, 192));
         if (ReferenceEquals(second, scaled)) throw new Exception("Pooled frame retained a different DPI.");
         pool.Return(scaled, true);
-        clock.Now += TimeSpan.FromMinutes(1);
+        clock.Now += TimeSpan.FromSeconds(5);
         pool.Trim();
         var fresh = pool.Rent(size, new Vector(192, 192));
         if (ReferenceEquals(fresh, scaled)) throw new Exception("An expired frame was reused.");

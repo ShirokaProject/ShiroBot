@@ -6,12 +6,13 @@ namespace ShiroBot.Integrations.Avalonia;
 /// <summary>Only detached CPU bitmaps are cached. Active frames and idle frames share one budget.</summary>
 internal sealed class RenderFramePool : IDisposable
 {
-    // Keep large server defaults off memory-constrained hosts. One oversized frame may
-    // still run exclusively; retaining it after the request would defeat the budget.
+    // One oversized frame may still run exclusively; never cache it after the request.
     internal static readonly int BudgetMiB = (int)Math.Clamp(
-        GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (16L * 1024 * 1024), 12, 36);
+        GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (16L * 1024 * 1024), 12, BudgetLimit());
     internal static readonly int Capacity = Math.Clamp(Environment.ProcessorCount, 1, 3);
-    private static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan BurstLifetime = TimeSpan.FromMilliseconds(750);
+    private static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(4);
+    private const int WarmFrameBytes = 12 * 1024 * 1024;
     private readonly Lock _lock = new();
     private readonly List<(RenderTargetBitmap Frame, int Charge, long Since)> _idle = new(Capacity);
     private readonly TimeProvider _clock;
@@ -19,6 +20,12 @@ internal sealed class RenderFramePool : IDisposable
     private readonly ITimer _timer;
     private int _allocated;
     private bool _disposed;
+
+    private static int BudgetLimit()
+    {
+        return int.TryParse(Environment.GetEnvironmentVariable("SHIROBOT_RENDER_BUDGET_MIB"), out var value)
+               && value is >= 12 and <= 36 ? value : 24;
+    }
 
     internal RenderFramePool(TimeProvider? clock = null, Func<bool>? underPressure = null)
     {
@@ -73,8 +80,10 @@ internal sealed class RenderFramePool : IDisposable
                 return;
             }
 
-            if (_idle.Count == 0) _timer.Change(Lifetime, Timeout.InfiniteTimeSpan);
             _idle.Add((frame, charge, _clock.GetTimestamp()));
+            // A second return shortens the first entry's lifetime. Don't postpone the
+            // oldest entry's deadline when a different size is repeatedly rented.
+            if (_idle.Count <= 2) ScheduleTrim();
         }
     }
 
@@ -84,22 +93,31 @@ internal sealed class RenderFramePool : IDisposable
         return info.HighMemoryLoadThresholdBytes > 0 && info.MemoryLoadBytes >= info.HighMemoryLoadThresholdBytes;
     }
 
+    private TimeSpan Remaining()
+    {
+        var entry = _idle[0];
+        var size = entry.Frame.PixelSize;
+        // Keep just one common-sized frame warm between closely spaced requests.
+        var lifetime = _idle.Count > 1 || (long)size.Width * size.Height * 4 > WarmFrameBytes
+            ? BurstLifetime : Lifetime;
+        return lifetime - _clock.GetElapsedTime(entry.Since);
+    }
+
+    private void ScheduleTrim()
+    {
+        var delay = Remaining();
+        _timer.Change(delay < TimeSpan.FromMilliseconds(1) ? TimeSpan.FromMilliseconds(1) : delay,
+            Timeout.InfiniteTimeSpan);
+    }
+
     internal void Trim()
     {
         lock (_lock)
         {
             if (_disposed) return;
             if (_underPressure()) Clear();
-            while (_idle.Count > 0)
-            {
-                var remaining = Lifetime - _clock.GetElapsedTime(_idle[0].Since);
-                if (remaining > TimeSpan.Zero)
-                {
-                    _timer.Change(remaining, Timeout.InfiniteTimeSpan);
-                    return;
-                }
-                EvictOldest();
-            }
+            while (_idle.Count > 0 && Remaining() <= TimeSpan.Zero) EvictOldest();
+            if (_idle.Count > 0) ScheduleTrim();
         }
     }
 
