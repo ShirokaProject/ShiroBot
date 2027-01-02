@@ -53,6 +53,9 @@ internal static class AvaloniaLohVerification
             if (!expectedHash.AsSpan().SequenceEqual(SHA256.HashData(controlBytes)))
                 throw new Exception("Generic control file rendering changed PNG output.");
             if (streamed >= buffered / 2) throw new Exception("File rendering did not remove payload-sized buffers.");
+            // Allow for pool misses and layout noise, but not a second full PNG allocation per render.
+            if (buffered - streamed > 5L * expected.Length * 3 / 2)
+                throw new Exception("Byte rendering allocated too many intermediate PNG buffers.");
             using var canceled = new CancellationTokenSource();
             await canceled.CancelAsync();
             try

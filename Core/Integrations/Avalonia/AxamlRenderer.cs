@@ -1,3 +1,7 @@
+using System.Buffers;
+using System.IO.Compression;
+using System.IO.Pipelines;
+using System.Threading.RateLimiting;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
@@ -12,14 +16,24 @@ using ShiroBot.SDK.Plugin;
 namespace ShiroBot.Integrations.Avalonia;
 
 /// <summary>
-///     Avalonia headless 渲染服务实现。所有渲染都串行在 Avalonia.UI 线程上执行。
-///     实现要点：把目标控件作为 Window.Content 加进 visual tree，让 styles / fonts / DataContext 正常 cascade，
-///     然后用 Headless 平台的 CaptureRenderedFrame 拿到位图，最后 Save 成 PNG。
+///     在 Avalonia.UI 线程串行布局和绘制。独立的 Skia 位图由后台线程独占、编码并释放。
 /// </summary>
 internal sealed class AxamlRenderer : IAvaloniaRenderContext
 {
     private static readonly string TempRoot =
         Path.Combine(Path.GetTempPath(), "shirobot-render");
+
+    private static readonly PngBitmapEncoderOptions PngOptions = new() { CompressionLevel = CompressionLevel.Fastest };
+    private static readonly SemaphoreSlim DrawGate = new(1, 1);
+    // One permit per MiB of raw pixels. Charge at least one worker's share for small images.
+    // An oversized image can still render, but must have the entire budget to itself.
+    private const int BudgetMiB = 36;
+    private static readonly int MinimumCharge = BudgetMiB / Math.Clamp(Environment.ProcessorCount, 1, 3);
+    private static readonly ConcurrencyLimiter Frames = new(new ConcurrencyLimiterOptions
+    {
+        PermitLimit = BudgetMiB,
+        QueueLimit = BudgetMiB // Only the holder of DrawGate can wait for pixels.
+    });
 
     public Task<byte[]> RenderPngAsync(
         string axaml,
@@ -112,103 +126,127 @@ internal sealed class AxamlRenderer : IAvaloniaRenderContext
         }, opts.Dpi, opts.Theme, frame => SavePngFile(frame, ct), ct).ConfigureAwait(false);
     }
 
-    private static Task<TResult> RenderInternalAsync<TResult>(
+    private static async Task<TResult> RenderInternalAsync<TResult>(
         Func<Control> controlFactory,
         double dpi,
         RenderTheme theme,
         Func<RenderTargetBitmap, TResult> save,
         CancellationToken ct)
     {
-        if (dpi <= 0) throw new ArgumentOutOfRangeException(nameof(dpi), "DPI 必须为正数。");
+        if (!IsFinitePositive(dpi)) throw new ArgumentOutOfRangeException(nameof(dpi), "DPI 必须为有限正数。");
 
-        ct.ThrowIfCancellationRequested();
-        AvaloniaIntegration.EnsureInitialized();
-
-        return Dispatcher.UIThread.InvokeAsync(
-            () =>
+        RenderTargetBitmap? frame = null;
+        RateLimitLease? lease = null;
+        try
+        {
+            await DrawGate.WaitAsync(ct).ConfigureAwait(false);
+            try
             {
-                AvaloniaHostBootstrapper.MarkRendering();
+                AvaloniaIntegration.EnsureInitialized();
+                await Dispatcher.UIThread.InvokeAsync(DrawAsync, DispatcherPriority.Render).ConfigureAwait(false);
+            }
+            finally
+            {
+                DrawGate.Release();
+            }
+
+            // A completed dispatcher task may resume inline on the UI thread.
+            if (Dispatcher.UIThread.CheckAccess())
+                await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            ct.ThrowIfCancellationRequested();
+            return save(frame!);
+        }
+        finally
+        {
+            try { frame?.Dispose(); }
+            finally { lease?.Dispose(); }
+        }
+
+        async Task DrawAsync()
+        {
+            AvaloniaHostBootstrapper.MarkRendering();
+            ct.ThrowIfCancellationRequested();
+            AvaloniaIntegration.ApplyRenderTheme(theme);
+
+            var content = controlFactory()
+                          ?? throw new InvalidOperationException("控件工厂返回了 null。");
+
+            var host = new Grid
+            {
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top,
+                ClipToBounds = false
+            };
+            host.Children.Add(content);
+
+            var window = new Window
+            {
+                Width = 1,
+                Height = 1,
+                Content = host
+            };
+
+            try
+            {
+                // 在 Window 上调 Show 让 visual tree attach + style/font/template 应用 + layout 计算。
+                // Headless 平台的 Window.Show 不会真的弹窗。
+                window.Show();
+
+                var constraint = ResolveMeasureConstraint(content);
+                content.Measure(constraint);
+                var desired = content.DesiredSize;
+                if (double.IsNaN(desired.Width) || double.IsInfinity(desired.Width) || desired.Width <= 0 ||
+                    double.IsNaN(desired.Height) || double.IsInfinity(desired.Height) || desired.Height <= 0)
+                    throw new InvalidOperationException(
+                        "无法自动确定渲染尺寸。请在 AXAML 根控件上设置有限的 Width/Height，或确保内容能计算出有限的 DesiredSize。");
+
+                var finalWidth =
+                    ResolveFinalAxisSize(content.Width, content.MinWidth, content.MaxWidth, desired.Width);
+                var finalHeight = ResolveFinalAxisSize(content.Height, content.MinHeight, content.MaxHeight,
+                    desired.Height);
+
+                // Wait while the headless window is still 1x1. Never block the dispatcher or
+                // leave a full-size window available for an extra headless frame while waiting.
+                var renderScale = dpi / 96d;
+                var pixelWidth = checked((int)Math.Ceiling(finalWidth * renderScale));
+                var pixelHeight = checked((int)Math.Ceiling(finalHeight * renderScale));
+                var mib = Math.Ceiling((double)pixelWidth * pixelHeight * 4 / (1024 * 1024));
+                lease = await Frames.AcquireAsync((int)Math.Clamp(mib, MinimumCharge, BudgetMiB), ct);
+                if (!lease.IsAcquired) throw new InvalidOperationException("无法分配渲染位图预算。");
+                Dispatcher.UIThread.VerifyAccess();
                 ct.ThrowIfCancellationRequested();
-                AvaloniaIntegration.ApplyRenderTheme(theme);
 
-                var content = controlFactory()
-                              ?? throw new InvalidOperationException("控件工厂返回了 null。");
+                content.Width = finalWidth;
+                content.Height = finalHeight;
+                host.Width = finalWidth;
+                host.Height = finalHeight;
+                window.Width = finalWidth;
+                window.Height = finalHeight;
 
-                var host = new Grid
-                {
-                    HorizontalAlignment = HorizontalAlignment.Left,
-                    VerticalAlignment = VerticalAlignment.Top,
-                    ClipToBounds = false
-                };
-                host.Children.Add(content);
+                // 强制布局更新到目标尺寸。
+                var size = new Size(finalWidth, finalHeight);
+                host.Measure(size);
+                host.Arrange(new Rect(size));
+                window.Measure(size);
+                window.Arrange(new Rect(size));
+                window.UpdateLayout();
 
-                var window = new Window
-                {
-                    Width = 1,
-                    Height = 1,
-                    Content = host
-                };
-
-                try
-                {
-                    // 在 Window 上调 Show 让 visual tree attach + style/font/template 应用 + layout 计算。
-                    // Headless 平台的 Window.Show 不会真的弹窗。
-                    window.Show();
-
-                    var constraint = ResolveMeasureConstraint(content);
-                    content.Measure(constraint);
-                    var desired = content.DesiredSize;
-                    if (double.IsNaN(desired.Width) || double.IsInfinity(desired.Width) || desired.Width <= 0 ||
-                        double.IsNaN(desired.Height) || double.IsInfinity(desired.Height) || desired.Height <= 0)
-                        throw new InvalidOperationException(
-                            "无法自动确定渲染尺寸。请在 AXAML 根控件上设置有限的 Width/Height，或确保内容能计算出有限的 DesiredSize。");
-
-                    var finalWidth =
-                        ResolveFinalAxisSize(content.Width, content.MinWidth, content.MaxWidth, desired.Width);
-                    var finalHeight = ResolveFinalAxisSize(content.Height, content.MinHeight, content.MaxHeight,
-                        desired.Height);
-
-                    content.Width = finalWidth;
-                    content.Height = finalHeight;
-                    host.Width = finalWidth;
-                    host.Height = finalHeight;
-                    window.Width = finalWidth;
-                    window.Height = finalHeight;
-
-                    // 强制布局更新到目标尺寸。
-                    var size = new Size(finalWidth, finalHeight);
-                    host.Measure(size);
-                    host.Arrange(new Rect(size));
-                    window.Measure(size);
-                    window.Arrange(new Rect(size));
-                    window.UpdateLayout();
-
-                    // RenderTargetBitmap renders the visual directly below. A headless
-                    // window frame here would allocate an additional, unused bitmap.
-
-                    // 直接按目标 DPI 渲染，而不是 96 DPI 排版后用 Viewbox 放大：
-                    // ImageBrush 等画刷会按排版尺寸先栅格化，Viewbox 放大后头像、图标会糊成马赛克。
-                    var renderScale = dpi / 96d;
-                    var pixelWidth = (int)Math.Ceiling(finalWidth * renderScale);
-                    var pixelHeight = (int)Math.Ceiling(finalHeight * renderScale);
-
-                    using var frame = new RenderTargetBitmap(
-                        new PixelSize(pixelWidth, pixelHeight),
-                        new Vector(dpi, dpi));
-                    frame.Render(host);
-
-                    return save(frame);
-                }
-                finally
-                {
-                    content.DataContext = null;
-                    host.Children.Clear();
-                    window.Content = null;
-                    window.Close();
-                    AvaloniaHostBootstrapper.MarkRendering();
-                }
-            },
-            DispatcherPriority.Render).GetTask();
+                // 直接按目标 DPI 渲染，而不是 96 DPI 排版后用 Viewbox 放大：
+                // ImageBrush 等画刷会按排版尺寸先栅格化，Viewbox 放大后头像、图标会糊成马赛克。
+                frame = new RenderTargetBitmap(
+                    new PixelSize(pixelWidth, pixelHeight),
+                    new Vector(dpi, dpi));
+                frame.Render(host);
+            }
+            finally
+            {
+                content.DataContext = null;
+                host.Children.Clear();
+                window.Content = null;
+                window.Close();
+                AvaloniaHostBootstrapper.MarkRendering();
+            }
+        }
     }
 
     private static Size ResolveMeasureConstraint(Control control)
@@ -247,10 +285,24 @@ internal sealed class AxamlRenderer : IAvaloniaRenderContext
 
     private static byte[] SavePngBytes(RenderTargetBitmap frame)
     {
-        using var stream = new MemoryStream();
-        frame.Save(stream, PngBitmapEncoderOptions.Default);
-        return stream.ToArray();
+        // The reader runs after Save, so synchronous writes must never pause for it.
+        var pipe = new Pipe(OutputBufferOptions);
+        try
+        {
+            using (var stream = pipe.Writer.AsStream())
+                frame.Save(stream, PngOptions);
+            if (!pipe.Reader.TryRead(out var result) || result.Buffer.IsEmpty)
+                throw new InvalidOperationException("PNG 编码未产生数据。");
+            return result.Buffer.ToArray();
+        }
+        finally
+        {
+            pipe.Reader.Complete();
+        }
     }
+
+    private static readonly PipeOptions OutputBufferOptions = new(pauseWriterThreshold: 0, resumeWriterThreshold: 0,
+        minimumSegmentSize: 16384, useSynchronizationContext: false);
 
     private static string SavePngFile(RenderTargetBitmap frame, CancellationToken ct)
     {
@@ -259,9 +311,9 @@ internal sealed class AxamlRenderer : IAvaloniaRenderContext
         var path = Path.Combine(TempRoot, $"{Guid.NewGuid():N}.png");
         try
         {
-            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 65536))
+            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1))
             {
-                frame.Save(stream, PngBitmapEncoderOptions.Default);
+                frame.Save(stream, PngOptions);
             }
 
             ct.ThrowIfCancellationRequested();

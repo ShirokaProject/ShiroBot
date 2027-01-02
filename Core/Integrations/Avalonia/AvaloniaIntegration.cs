@@ -48,7 +48,6 @@ public static class AvaloniaIntegration
         {
             if (_bootstrap is null && Application.Current is null)
                 _bootstrap = AvaloniaHostBootstrapper.Start();
-            ApplyThemeMode();
         }
     }
 
@@ -64,6 +63,7 @@ public static class AvaloniaIntegration
             if (_renderer is not null)
             {
                 EnsureInitialized();
+                ApplyThemeMode();
                 return _renderer;
             }
 
